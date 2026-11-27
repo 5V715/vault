@@ -6,7 +6,7 @@ N: android=http://schemas.android.com/apk/res/android (line=2)
       A: http://schemas.android.com/apk/res/android:allowBackup(0x01010280)=false
       A: http://schemas.android.com/apk/res/android:usesCleartextTraffic(0x010104ec)=false
       E: activity (line=18)
-        A: http://schemas.android.com/apk/res/android:name(0x01010003)="dev.vault.android.MainActivity" (Raw: "dev.vault.android.MainActivity")
+        A: http://schemas.android.com/apk/res/android:name(0x01010003)="dev.silas.vault.MainActivity" (Raw: "dev.silas.vault.MainActivity")
         A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true
         E: intent-filter (line=21)
           E: action (line=22)

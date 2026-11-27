@@ -18,6 +18,8 @@ app doesn't work.
   come later.
 - Minimum Android 11 (API 30); target the current API level.
 - Rust core via UniFFI. Reuse `vault-container` and `vault-server` as they are.
+- Application id and namespace `dev.silas.vault` (owner decision 2026-11-27); Kotlin
+  packages `dev.silas.vault` (:app), `dev.silas.vault.core`, `dev.silas.vault.ffi`.
 
 ## Goals
 

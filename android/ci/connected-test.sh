@@ -43,13 +43,13 @@ if [ -n "${VAULT_STAND_IN:-}" ]; then
   adb reverse --list
   extra+=("-Pandroid.testInstrumentationRunnerArguments.standIn=$control_port")
 fi
-death_class=dev.vault.android.pairing.ProcessDeathTest
+death_class=dev.silas.vault.pairing.ProcessDeathTest
 extra+=("-Pandroid.testInstrumentationRunnerArguments.notClass=$death_class")
 ci/gradle.sh --stacktrace "${extra[@]}" "$@"
 rc=$?
 
-pkg=dev.vault.android
-runner=dev.vault.android.test/androidx.test.runner.AndroidJUnitRunner
+pkg=dev.silas.vault
+runner=dev.silas.vault.test/androidx.test.runner.AndroidJUnitRunner
 death_results=()
 death_fail() {
   echo "connected-test: process death: $*" >&2

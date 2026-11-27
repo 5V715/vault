@@ -18,7 +18,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.vault.ffi"
+    namespace = "dev.silas.vault.ffi"
     // `platforms;android-37.0`: AGP 9's minor-API form of the pinned compileSdk.
     val (compileMajor, compileMinor) = libs.versions.compileSdk.get().split('.').map(String::toInt)
     compileSdk {

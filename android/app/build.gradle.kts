@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-    // Placeholder identity: the applicationId is permanent once an APK is
-    // installed (updates must match it and the signing key); settle it before
-    // the first release.
-    namespace = "dev.vault.android"
+    // The app's identity (owner decision 2026-11-27): the applicationId is
+    // permanent once an APK is installed (updates must match it and the
+    // signing key).
+    namespace = "dev.silas.vault"
     // `platforms;android-37.0`: AGP 9's minor-API form of the pinned compileSdk.
     val (compileMajor, compileMinor) = libs.versions.compileSdk.get().split('.').map(String::toInt)
     compileSdk {
@@ -19,7 +19,7 @@ android {
     ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
-        applicationId = "dev.vault.android"
+        applicationId = "dev.silas.vault"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 1

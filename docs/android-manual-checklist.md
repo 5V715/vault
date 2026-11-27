@@ -8,14 +8,13 @@ in CI** and has to be checked by hand on real phones before a release: at least 
 phone on **Android 11 (API 30)** and one on a **recent version (API 36 or later)**.
 
 Use test vaults only (data you can lose). Tick a box only after seeing the expected
-result. `adb` commands assume USB debugging; `<pkg>` is `dev.vault.android` (placeholder,
-see item 0).
+result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 
 ## 0. Before the first release
 
-- [ ] **Application id decided.** `dev.vault.android` is a placeholder
+- [x] **Application id decided** (owner, 2026-11-27): `dev.silas.vault`
       (`android/app/build.gradle.kts`). It cannot change after users install the app
-      without them restoring every vault from a replica. Owner decision.
+      without them restoring every vault from a replica.
 - [ ] **Signing keystore** created offline and backed up; `keys/android-cert.sha256`
       committed; the fingerprint published outside the repository
       ([`docs/android.md`](android.md), "Releases").

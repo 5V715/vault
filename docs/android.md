@@ -11,12 +11,11 @@ It is sideloaded only (no Play Store) and needs no Google Play Services. Design:
 What a person has to check on a real phone, because the emulators in CI cannot:
 [`docs/android-manual-checklist.md`](android-manual-checklist.md).
 
-> **Placeholder application id.** The app is built as `dev.vault.android`. This id is
-> permanent once an APK is installed: Android updates an app only from an APK with the
-> same id **and** the same signing certificate. The id is an open owner decision and
-> must be settled before the first release. If it changes later, the new app is a
-> different app: it cannot read the old one's vaults, which then have to be restored
-> from a replica with the recovery key.
+> **Application id.** The app is `dev.silas.vault` (owner decision 2026-11-27). This id
+> is permanent once an APK is installed: Android updates an app only from an APK with
+> the same id **and** the same signing certificate. A different id would be a different
+> app: it could not read this one's vaults, which would have to be restored from a
+> replica with the recovery key.
 
 ## Requirements
 
@@ -37,7 +36,7 @@ What a person has to check on a real phone, because the emulators in CI cannot:
   | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` | the session service that keeps a paired browser served |
   | `POST_NOTIFICATIONS` | the session notification with its Stop action (Android 13+ asks) |
   | `RECEIVE_BOOT_COMPLETED` | background replication jobs survive a reboot (no boot receiver of the app's own) |
-  | `dev.vault.android.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | declared and used by AndroidX Core itself (signature level), not a user permission |
+  | `dev.silas.vault.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | declared and used by AndroidX Core itself (signature level), not a user permission |
 
 ## Install
 
@@ -304,8 +303,7 @@ covers the signed APK that is published, not only CI's unsigned one.
 
 ### Before the first release (once)
 
-1. Settle the application id (`android/app/build.gradle.kts`, `applicationId`, see the
-   note at the top).
+1. (Done: the application id is `dev.silas.vault`, see the note at the top.)
 2. Create the signing keystore **offline**, on the signing machine, with a strong
    password, and back it up (losing it means no updates: users would have to uninstall,
    losing their vaults, and restore). For example:
