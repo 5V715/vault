@@ -15,6 +15,8 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 - [x] **Application id decided** (owner, 2026-11-27): `dev.silas.vault`
       (`android/app/build.gradle.kts`). It cannot change after users install the app
       without them restoring every vault from a replica.
+- [ ] **Tag ruleset**: `refs/tags/v*` protected against updates and deletions, creation
+      restricted to the owner ([`docs/android.md`](android.md), "Before the first release").
 - [ ] **Signing keystore** created offline and backed up; `keys/android-cert.sha256`
       committed; the fingerprint published outside the repository
       ([`docs/android.md`](android.md), "Releases").

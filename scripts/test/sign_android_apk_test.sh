@@ -63,7 +63,9 @@ pin="$(keystore "$tmp/offline/android.p12")" || { echo "could not create the tes
 other_pin="$(keystore "$tmp/offline/other.p12")" || exit 1
 [ "$pin" != "$other_pin" ] || { echo "test keystores agree?"; exit 1; }
 
-# repo <name> [pin]: a copy of the scripts with the given trust root and APK pin.
+# repo <name> [pin]: a copy of the scripts with the given trust root and APK pin, in a
+# git repository whose (lightweight) tag $tag names its one commit, as the owner's clone.
+git_t() { git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false -c gpg.ssh.program=ssh-keygen "$@"; }
 repo() {
   local r="$tmp/$1/repo"
   mkdir -p "$r/scripts" "$r/keys"
@@ -71,8 +73,15 @@ repo() {
   printf '%s\n' "$line" > "$r/keys/allowed_signers"
   cat "$tmp/offline/release.pub" > "$r/keys/release.pub"
   printf '%s\n' "${2:-$pin}" > "$r/keys/android-cert.sha256"
+  git_t -C "$r" init -q
+  git_t -C "$r" add -A
+  git_t -C "$r" commit -q -m "release $tag"
+  git_t -C "$r" tag "$tag"
   echo "$r"
 }
+# The commit of the local tag in the test repo <name>.
+commit_of() { git -C "$tmp/$1/repo" rev-parse --verify "refs/tags/$tag^{commit}"; }
+san="https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/$tag"
 
 # fake <name>: a fake GitHub holding the draft release $tag, as release.yml leaves it.
 fake() {
@@ -83,15 +92,20 @@ fake() {
   if [ "$real" = 1 ]; then cp "$VAULT_TEST_APK" "$d/$unsigned"; else fake_apk dev.silas.vault "$version" > "$d/$unsigned"; fi
   (cd "$d" && for a in $archives $unsigned; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
   touch "$d/.draft"
-  attest "$f" "$d/$unsigned"
+  # The remote tag and the attestation name the commit of the owner's local tag.
+  mkdir -p "$f/tags"
+  src_commit="$(commit_of "$1" 2> /dev/null || echo 0000000000000000000000000000000000000000)"
+  echo "$src_commit" > "$f/tags/$tag"
+  attest "$f" "$d/$unsigned" "refs/tags/$tag" "$src_commit"
   echo "$f"
 }
 # fake_apk <id> <versionName>: an unsigned APK as the fake aapt2 reads it.
 fake_apk() { printf 'FAKE-APK package=%s versionName=%s versionCode=4\nunsigned apk\n' "$1" "$2"; }
-# attest <fake> <file> [ref]: the attestation release.yml makes (fake gh's store).
+# attest <fake> <file> [ref] [source-commit] [san]: an attestation as release.yml makes it
+# (fake gh's store): certificate SAN, source ref, source commit.
 attest() {
   mkdir -p "$1/attestations"
-  echo "5V715/vault/.github/workflows/release.yml ${3:-refs/tags/$tag}" >> "$1/attestations/$(sha256_file "$2")"
+  echo "${5:-$san} ${3:-refs/tags/$tag} ${4:-$(cat "$1/tags/$tag")}" >> "$1/attestations/$(sha256_file "$2")"
 }
 # replace_unsigned <fake> <content-file>: swaps the draft's unsigned APK and its line.
 replace_unsigned() {
@@ -224,18 +238,97 @@ apk_refuses_unattested_apk() {
   check "attested from refs/heads/main: uploads nothing" no_upload
 }
 
+apk_binds_the_attestation_to_the_local_tag_commit() {
+  local r f c
+  # Someone with write access moved the remote tag to their commit, and release.yml ran
+  # there: a genuine attestation for refs/tags/<tag>, but not of the owner's commit.
+  r="$(repo moved)"; f="$(fake moved)"
+  c=1111111111111111111111111111111111111111
+  echo "$c" > "$f/tags/$tag"
+  rm -r "$f/attestations"; attest "$f" "$f/releases/$tag/$unsigned" "refs/tags/$tag" "$c"
+  sign_apk moved "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "remote tag moved: fails" failed
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  check "remote tag moved: names both commits" bash -c 'grep -qF "$1" <<< "$2" && grep -qF "$3" <<< "$2"' _ "$c" "$out" "$(commit_of moved)"
+  check "remote tag moved: never verifies or signs, uploads nothing" no_upload
+  # The remote tag agrees, but the attestation is of another commit (tag moved and back).
+  r="$(repo othercommit)"; f="$(fake othercommit)"
+  rm -r "$f/attestations"; attest "$f" "$f/releases/$tag/$unsigned" "refs/tags/$tag" "$c"
+  sign_apk othercommit "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "attestation of another commit: fails" failed
+  check "attestation of another commit: passes the local commit to gh" grep -qF -- $'--source-digest\t'"$(commit_of othercommit)" "$log"
+  check "attestation of another commit: uploads nothing" no_upload
+  # A look-alike workflow (gh's --signer-workflow would match it as a prefix).
+  for wf in release.yml.yml release_yml-x.yml; do
+    r="$(repo "look-$wf")"; f="$(fake "look-$wf")"
+    rm -r "$f/attestations"
+    attest "$f" "$f/releases/$tag/$unsigned" "refs/tags/$tag" "$(commit_of "look-$wf")" \
+      "https://github.com/5V715/vault/.github/workflows/$wf@refs/tags/$tag"
+    sign_apk "look-$wf" "$r" "$f" "$tag" "$tmp/offline/android.p12"
+    check "attested by $wf: fails" failed
+    check "attested by $wf: asks for the exact identity" grep -qF -- $'--cert-identity\t'"$san" "$log"
+    check "attested by $wf: uploads nothing" no_upload
+  done
+  # No local tag: nothing to bind to.
+  r="$(repo notag)"; f="$(fake notag)"
+  git -C "$r" tag -d "$tag" > /dev/null
+  sign_apk notag "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "no local tag: fails" failed
+  check "no local tag: says so" says "no local tag"
+}
+
+apk_checks_a_signed_tag() {
+  local r f
+  # A signed tag (SSH signature) whose key the clone trusts: verified and said so.
+  r="$(repo signedtag)"
+  git -C "$r" tag -d "$tag" > /dev/null
+  git_t -C "$r" -c gpg.format=ssh -c user.signingkey="$tmp/offline/release" tag -s -m "release $tag" "$tag"
+  git -C "$r" config gpg.format ssh
+  git -C "$r" config gpg.ssh.program ssh-keygen # not a host-wide signing helper
+  git -C "$r" config gpg.ssh.allowedSignersFile "$tmp/signedtag/allowed"
+  printf 'test@example.invalid %s\n' "$(cut -d' ' -f1,2 "$tmp/offline/release.pub")" > "$tmp/signedtag/allowed"
+  f="$(fake signedtag)"
+  sign_apk signedtag "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "signed tag, key trusted: signs" succeeded
+  check "signed tag, key trusted: says the tag signature verified" says "tag signature: verified"
+  # The same signed tag where git cannot verify it: refused.
+  r="$(repo badsig)"
+  git -C "$r" tag -d "$tag" > /dev/null
+  git_t -C "$r" -c gpg.format=ssh -c user.signingkey="$tmp/offline/release" tag -s -m "release $tag" "$tag"
+  git -C "$r" config gpg.format ssh
+  git -C "$r" config gpg.ssh.program ssh-keygen # not a host-wide signing helper
+  git -C "$r" config gpg.ssh.allowedSignersFile "$tmp/badsig/allowed"
+  printf 'test@example.invalid %s\n' "$(cut -d' ' -f1,2 "$tmp/offline/release.pub" | sed 's/AAAA/AAAB/')" > "$tmp/badsig/allowed"
+  f="$(fake badsig)"
+  sign_apk badsig "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "signed tag that does not verify: fails" failed
+  check "signed tag that does not verify: says so" says "does not verify"
+  check "signed tag that does not verify: uploads nothing" no_upload
+  # An unsigned (lightweight) tag: signs, and says exactly what was checked.
+  r="$(repo plaintag)"; f="$(fake plaintag)"
+  sign_apk plaintag "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "unsigned tag: signs" succeeded
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  check "unsigned tag: says the tag is not signed and which commit it binds to" \
+    bash -c 'grep -qF "is not signed" <<< "$1" && grep -qF "$2" <<< "$1"' _ "$out" "$(commit_of plaintag)"
+}
+
 apk_verifies_a_downloaded_bundle() {
   local r f d dg
   r="$(repo bundle)"; f="$(fake bundle)"
   d="$f/releases/$tag"
   rm -r "$f/attestations" # only the bundle can vouch for it now
   dg="$(sha256_file "$d/$unsigned")"
-  echo "fake-bundle $dg 5V715/vault/.github/workflows/release.yml refs/tags/$tag" > "$tmp/bundle/good.jsonl"
-  echo "fake-bundle $dg 5V715/vault/.github/workflows/ci.yml refs/tags/$tag" > "$tmp/bundle/other.jsonl"
+  echo "fake-bundle $dg $san refs/tags/$tag $(commit_of bundle)" > "$tmp/bundle/good.jsonl"
+  echo "fake-bundle $dg https://github.com/5V715/vault/.github/workflows/ci.yml@refs/tags/$tag refs/tags/$tag $(commit_of bundle)" > "$tmp/bundle/other.jsonl"
+  echo "fake-bundle $dg $san refs/tags/$tag 1111111111111111111111111111111111111111" > "$tmp/bundle/othercommit.jsonl"
   echo "trusted root" > "$tmp/bundle/root.jsonl"
   sign_apk bundle "$r" "$f" --bundle "$tmp/bundle/other.jsonl" "$tag" "$tmp/offline/android.p12"
   check "bundle from another workflow: fails" failed
   check "bundle from another workflow: uploads nothing" no_upload
+  sign_apk bundle "$r" "$f" --bundle "$tmp/bundle/othercommit.jsonl" "$tag" "$tmp/offline/android.p12"
+  check "bundle of another commit: fails" failed
+  check "bundle of another commit: uploads nothing" no_upload
   sign_apk bundle "$r" "$f" --trusted-root "$tmp/bundle/root.jsonl" "$tag" "$tmp/offline/android.p12"
   check "--trusted-root without --bundle: refused" says "needs --bundle"
   sign_apk bundle "$r" "$f" --bundle "$tmp/bundle/good.jsonl" --trusted-root "$tmp/bundle/root.jsonl" "$tag" "$tmp/offline/android.p12"
@@ -391,6 +484,7 @@ apk_validates_arguments() {
 }
 
 all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
+apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
 apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
 apk_refuses_keystore_inside_repo apk_validates_arguments"

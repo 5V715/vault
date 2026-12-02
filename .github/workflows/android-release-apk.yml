@@ -70,7 +70,8 @@ jobs:
           bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           VAULT_TEST_APKSIGNER="$bt/apksigner" VAULT_TEST_AAPT2="$bt/aapt2" VAULT_TEST_ZIPALIGN="$bt/zipalign" VAULT_TEST_APK="$PWD/${apk[0]}" \
             scripts/test/sign_android_apk_test.sh apk_happy_path_then_sign_release apk_refuses_wrong_keystore apk_refuses_tampered_unsigned_apk \
-              apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk apk_verifies_a_downloaded_bundle
+              apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk apk_verifies_a_downloaded_bundle \
+              apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
           # The artifact is still the unsigned APK the release ships.
           if "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" verify "${apk[0]}" > /dev/null 2>&1; then
             echo "::error::${apk[0]} is signed"; exit 1

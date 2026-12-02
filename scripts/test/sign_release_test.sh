@@ -19,7 +19,9 @@ apks="vault-android-$version-unsigned.apk vault-android-$version.apk"
 # naming the certificate's SHA-256. pin is keys/android-cert.sha256 of every test repo.
 pin="$(printf 'test android certificate' | { sha256sum 2> /dev/null || shasum -a 256; } | awk '{print $1}')"
 other_pin="$(printf 'another certificate' | { sha256sum 2> /dev/null || shasum -a 256; } | awk '{print $1}')"
-fake_signed() { printf 'asset %s\nFAKE-APK-SIGNATURE %s' "$1" "$2"; }
+# fake_signed <name> <cert> [versionName] [package]: the first line is what the fake aapt2
+# (scripts/test/fake-android-tools) reads.
+fake_signed() { printf 'FAKE-APK package=%s versionName=%s versionCode=4\nasset %s\nFAKE-APK-SIGNATURE %s' "${4:-dev.silas.vault}" "${3:-$version}" "$1" "$2"; }
 
 sha256_file() {
   if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -64,7 +66,7 @@ run() {
   : > "$log"
   rc=0
   out="$(printf '%s\n' "$answer" | env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
-    APKSIGNER="$scripts/test/fake-apksigner/apksigner" \
+    APKSIGNER="$scripts/test/fake-apksigner/apksigner" AAPT2="$scripts/test/fake-android-tools/aapt2" \
     ${auth_fail:+VAULT_FAKE_GH_AUTH_FAIL=1} "$BASH" "$r/scripts/sign-release.sh" "$@" 2>&1)" || rc=$?
 }
 
@@ -82,6 +84,7 @@ check() {
 failed() { [ "$rc" != 0 ]; }
 succeeded() { [ "$rc" = 0 ]; }
 says() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
+says_one() { says "$1" || says "$2"; }
 draft() { [ -e "$1/releases/$tag/.draft" ]; }
 published() { ! draft "$1"; }
 unsigned() { [ ! -e "$1/releases/$tag/SHA256SUMS.sig" ]; }
@@ -247,6 +250,26 @@ sign_refuses_swapped_signed_apk() {
   check "placeholder certificate pin: uploads nothing" no_upload
 }
 
+sign_refuses_other_owner_signed_apk() {
+  local r f d a v
+  # An APK the owner did sign (pinned certificate), but of another release or app, swapped
+  # in under this tag's name with its line rewritten.
+  a="vault-android-$version.apk"
+  for v in "1.1.0 dev.silas.vault" "$version dev.silas.vault.other"; do
+    r="$(repo "older-${v%% *}")"; f="$(fake "older-${v%% *}")"
+    d="$f/releases/$tag"
+    # shellcheck disable=SC2086 # two words: version, package
+    fake_signed "$a" "$pin" $v > "$d/$a"
+    grep -v "  $a\$" "$d/SHA256SUMS" > "$d/s"
+    printf '%s  %s\n' "$(sha256_file "$d/$a")" "$a" >> "$d/s"
+    LC_ALL=C sort -k2,2 "$d/s" > "$d/SHA256SUMS"; rm "$d/s"
+    run "older-${v%% *}" "$r" "$f" y "$tag" "$tmp/offline/release"
+    check "owner-signed APK ($v): fails" failed
+    check "owner-signed APK ($v): says which" says_one "versionName '1.1.0', not $version" "package 'dev.silas.vault.other', not dev.silas.vault"
+    check "owner-signed APK ($v): uploads nothing" no_upload
+  done
+}
+
 sign_refuses_unlisted_assets() {
   local r f
   # An asset SHA256SUMS does not list would be published unsigned next to the others.
@@ -279,7 +302,7 @@ sign_validates_arguments() {
 
 all="sign_happy_path sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
 sign_refuses_key_inside_repo sign_refuses_wrong_key sign_refuses_placeholder_trust_root
-sign_refuses_unexpected_sums sign_requires_signed_apk sign_refuses_swapped_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_validates_arguments"
+sign_refuses_unexpected_sums sign_requires_signed_apk sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

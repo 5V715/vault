@@ -202,8 +202,11 @@ fetch the script again. Publish the new fingerprint too.
    `scripts/sign-android-apk.sh v1.2.3 /media/offline/vault-android.p12`. It uploads
    `vault-android-1.2.3.apk` and adds its line to `SHA256SUMS`, so the signature of the
    next step covers the APK that is published. Before signing it checks the unsigned
-   APK's GitHub artifact attestation (made by `release.yml` for the tag) and its
-   application id and version. See [`docs/android.md`](android.md),
+   APK's GitHub artifact attestation (made by exactly `release.yml` at the tag, from the
+   commit your local tag names, which the remote tag must also name) and its application
+   id and version. Protect `v*` tags with a repository ruleset (no updates or deletions,
+   creation restricted to you); see [`docs/android.md`](android.md), "Before the first
+   release". See [`docs/android.md`](android.md),
    "Releases".
 4. On the signing machine, with the key available:
 

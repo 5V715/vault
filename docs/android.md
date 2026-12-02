@@ -304,7 +304,14 @@ covers the signed APK that is published, not only CI's unsigned one.
 ### Before the first release (once)
 
 1. (Done: the application id is `dev.silas.vault`, see the note at the top.)
-2. Create the signing keystore **offline**, on the signing machine, with a strong
+2. **Protect the release tags** (owner, in the repository settings; nothing in this
+   repository changes them): a tag ruleset for `refs/tags/v*` that blocks updates and
+   deletions and restricts creation to you (Settings → Rules → Rulesets → New tag
+   ruleset: target `v*`, "Restrict creations", "Restrict updates", "Restrict deletions",
+   no bypass for others). Without it, anyone with write access can move a `v*` tag, and
+   `release.yml` would then build and attest *their* commit under the tag's name. The
+   signing script catches that (below), but the ruleset stops it first.
+3. Create the signing keystore **offline**, on the signing machine, with a strong
    password, and back it up (losing it means no updates: users would have to uninstall,
    losing their vaults, and restore). For example:
 
@@ -313,7 +320,7 @@ covers the signed APK that is published, not only CI's unsigned one.
      -alias vault-android -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=vault android"
    ```
 
-3. Commit the certificate's SHA-256 (the value `apksigner` reports), lower-case hex, one
+4. Commit the certificate's SHA-256 (the value `apksigner` reports), lower-case hex, one
    line:
 
    ```sh
@@ -328,7 +335,9 @@ covers the signed APK that is published, not only CI's unsigned one.
 1. Raise `versionCode` and set `versionName` to the release version (the tag without
    `v`) in `android/app/build.gradle.kts`. The workflow refuses a tag whose version does
    not equal the APK's `versionName`.
-2. Tag and push (`git tag v1.2.3 && git push origin v1.2.3`). The `release` workflow builds
+2. Tag the commit you reviewed and push the tag, preferably a signed tag
+   (`git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3`; with SSH signing set
+   `gpg.format=ssh` and, so that `git tag -v` can check it, `gpg.ssh.allowedSignersFile`). The `release` workflow builds
    the tools and, through `.github/workflows/android-release-apk.yml`, the APK with all
    three ABIs from a clean state (no Gradle cache, `--no-build-cache`), runs the APK
    checks (application id `dev.silas.vault`, versionName = tag), creates a GitHub
@@ -355,13 +364,22 @@ covers the signed APK that is published, not only CI's unsigned one.
      v1.2.3 /media/offline/vault-android.p12
    ```
 
-   It refuses unless the release is an unsigned draft without a signed APK and
-   `keys/android-cert.sha256` is set. Before signing anything it:
+   Run it from your own clone, which holds your tag. It refuses unless the release is an
+   unsigned draft without a signed APK and `keys/android-cert.sha256` is set. Before
+   signing anything it:
+   - takes the commit from **your local tag** `v1.2.3`. A signed tag must verify with
+     `git tag -v` (it refuses if it does not, e.g. no `gpg.ssh.allowedSignersFile`); for
+     an unsigned tag it says that only your clone's tag vouches for the commit and prints
+     it, so check it is the commit you reviewed;
+   - requires the remote tag `v1.2.3` to name the same commit (a moved tag is refused);
    - checks the unsigned APK against `SHA256SUMS`;
    - verifies where it comes from, independently of the draft (whose assets anyone with
-     write access could replace together with their `SHA256SUMS` line):
-     `gh attestation verify <apk> -R 5V715/vault --signer-workflow
-     5V715/vault/.github/workflows/release.yml --source-ref refs/tags/v1.2.3`;
+     write access could replace together with their `SHA256SUMS` line), bound to that
+     commit and to the exact workflow identity:
+     `gh attestation verify <apk> -R 5V715/vault --cert-identity
+     https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/v1.2.3
+     --source-ref refs/tags/v1.2.3 --source-digest <commit> --deny-self-hosted-runners`
+     (`--signer-workflow` would also accept a look-alike such as `release.yml.yml`);
    - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault` and
      versionName `1.2.3`.
 
@@ -373,7 +391,7 @@ covers the signed APK that is published, not only CI's unsigned one.
    the native libraries). Only then does it upload `vault-android-1.2.3.apk`, replace
    `SHA256SUMS` with one that also lists it, and check the draft serves that file.
 4. Then sign and publish as for every release ([`docs/install.md`](install.md),
-   "Release procedure"). `sign-release.sh` now also needs `apksigner`:
+   "Release procedure"). `sign-release.sh` now also needs `apksigner` and `aapt2`:
 
    ```sh
    scripts/sign-release.sh v1.2.3 /media/offline/vault-release
@@ -382,8 +400,9 @@ covers the signed APK that is published, not only CI's unsigned one.
    It requires `SHA256SUMS` to list exactly the five archives and both APKs, and the
    draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
    the draft is the one listed **and** that `apksigner verify --print-certs` shows v3,
-   one signer and the pinned certificate (a swap of the APK and its line since step 3 is
-   refused), before it asks you to sign.
+   one signer and the pinned certificate, and that `aapt2` shows package `dev.silas.vault`
+   and versionName `1.2.3` (a swap of the APK and its line since step 3, even for another
+   APK you signed, is refused), before it asks you to sign. It needs `aapt2` too.
 5. Install the published APK on a phone over the previous release (the update path) and
    go through the release part of the [manual checklist](android-manual-checklist.md).
 

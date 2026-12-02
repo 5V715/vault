@@ -10,8 +10,9 @@ Serves releases from a local directory instead of GitHub:
     $VAULT_FAKE_GH_DIR/releases/<tag>/.prerelease   present if marked as a pre-release
     $VAULT_FAKE_GH_DIR/order               optional: tags newest first (default: name, descending)
 
-    $VAULT_FAKE_GH_DIR/attestations/<sha256>   an attestation for a file with that digest:
-                              one line "<signer-workflow> <source-ref>"
+    $VAULT_FAKE_GH_DIR/attestations/<sha256>   attestations for a file with that digest, one
+                              per line: "<certificate SAN> <source-ref> <source-digest>"
+    $VAULT_FAKE_GH_DIR/tags/<tag>   the commit the remote tag points to (lightweight)
 
 Environment:
     VAULT_FAKE_GH_DIR         the directory above (required)
@@ -24,8 +25,10 @@ Supported: auth status; release view [tag] --json F --jq EXPR (EXPR: .tagName, .
 .assets[].name); release list [--exclude-drafts] [--exclude-pre-releases] [--limit N]
 --json F --jq '.[] | [.tagName, (.isLatest|tostring)] | @tsv'; release download <tag> -p NAME... -D DIR; release upload <tag> [--clobber] FILE...;
 release edit <tag> --draft=false; release delete-asset <tag> NAME --yes;
-attestation verify FILE --repo 5V715/vault --signer-workflow W --source-ref R
-[--bundle B [--custom-trusted-root T]] (a bundle file holds "fake-bundle <sha256> W R").
+attestation verify FILE --repo 5V715/vault --cert-identity SAN --source-ref R --source-digest D
+--deny-self-hosted-runners [--bundle B [--custom-trusted-root T]] (a bundle file holds
+"fake-bundle <sha256> SAN R D"; SAN matches exactly, as gh's --cert-identity does);
+api repos/5V715/vault/git/ref/tags/<tag> --jq '.object.type + " " + .object.sha'.
 Every command must name --repo 5V715/vault (or -R).
 """
 import fnmatch
@@ -82,14 +85,18 @@ def main():
     if argv[:2] == ["attestation", "verify"]:
         args = argv[2:]
         repos = take(args, "--repo", "-R")
-        signer = take(args, "--signer-workflow")
+        ident = take(args, "--cert-identity")
         ref = take(args, "--source-ref")
+        src = take(args, "--source-digest")
         bundle = take(args, "--bundle", "-b")
         troot = take(args, "--custom-trusted-root")
-        if repos != [REPO] or len(signer) != 1 or len(ref) != 1 or len(args) != 1 or (troot and not bundle):
+        deny = "--deny-self-hosted-runners" in args
+        args[:] = [a for a in args if a != "--deny-self-hosted-runners"]
+        if (repos != [REPO] or len(ident) != 1 or len(ref) != 1 or len(src) != 1 or not deny
+                or len(args) != 1 or (troot and not bundle)):
             die(f"fake gh: unsupported attestation arguments: {argv}")
         digest = hashlib.sha256(Path(args[0]).read_bytes()).hexdigest()
-        want = f"{signer[0]} {ref[0]}"
+        want = f"{ident[0]} {ref[0]} {src[0]}"
         if bundle:
             ok = Path(bundle[0]).read_text().split() == ["fake-bundle", digest] + want.split()
         else:
@@ -98,6 +105,17 @@ def main():
         if not ok:
             die(f"Error: verifying with issuer \"sigstore.dev\": no attestation matched sha256:{digest} ({want})")
         print("✓ Verification succeeded!")
+        return
+    if argv[:1] == ["api"]:
+        args = argv[1:]
+        jq = take(args, "--jq", "-q")
+        prefix = f"repos/{REPO}/git/ref/tags/"
+        if len(args) != 1 or not args[0].startswith(prefix) or jq != ['.object.type + " " + .object.sha']:
+            die(f"fake gh: unsupported api call: {argv}")
+        t = root / "tags" / args[0][len(prefix):]
+        if not t.is_file():
+            die("gh: Not Found (HTTP 404)")
+        print(f"commit {t.read_text().strip()}")
         return
     if argv[:1] != ["release"] or len(argv) < 2:
         die(f"fake gh: unsupported command: {argv}")

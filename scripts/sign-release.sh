@@ -10,14 +10,15 @@
 #    <tag> and the unsigned and signed Android APKs (run scripts/sign-android-apk.sh
 #    first), and that the draft holds no other asset. Checks the signed APK on the draft:
 #    it matches its line, and apksigner verify --print-certs reports v3, one signer, and
-#    the certificate keys/android-cert.sha256 pins (someone with write access could have
-#    swapped the APK and its line since sign-android-apk.sh). Prints SHA256SUMS and asks
-#    for confirmation.
+#    the certificate keys/android-cert.sha256 pins, and aapt2 dump badging reports package
+#    dev.silas.vault and versionName <version> (someone with write access could have
+#    swapped the APK and its line since sign-android-apk.sh, even for another APK the
+#    owner signed). Prints SHA256SUMS and asks for confirmation.
 # 3. Signs it: ssh-keygen -Y sign -n vault-release (asks for the key's passphrase).
 # 4. Verifies the signature against keys/allowed_signers, as the install scripts will.
 # 5. Uploads SHA256SUMS.sig and publishes the release (gh release edit --draft=false).
 # The private key is only ever passed to ssh-keygen by path: never printed, never copied.
-# Needs gh, ssh-keygen and apksigner (SDK build tools; or set APKSIGNER). See
+# Needs gh, ssh-keygen, apksigner and aapt2 (SDK build tools; or set APKSIGNER, AAPT2). See
 # docs/install.md and docs/android.md ("Releases").
 set -euo pipefail
 
@@ -54,8 +55,9 @@ pin="$(tr -d ' \r\n' < "$root/keys/android-cert.sha256" 2> /dev/null || true)"
   die "Android signing certificate not set up: keys/android-cert.sha256 must hold the certificate's SHA-256 (see docs/android.md)"
 
 apksigner="${APKSIGNER:-apksigner}"
-for tool in gh ssh-keygen "$apksigner"; do
-  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner: Android SDK build-tools; or set APKSIGNER)"
+aapt2="${AAPT2:-aapt2}"
+for tool in gh ssh-keygen "$apksigner" "$aapt2"; do
+  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner, aapt2: Android SDK build-tools; or set APKSIGNER, AAPT2)"
 done
 gh auth status > /dev/null 2>&1 || die "gh is not logged in to GitHub; run: gh auth login"
 
@@ -125,7 +127,13 @@ grep -qx 'Number of signers: 1' "$tmp/apk-verify.txt" || die "$apk does not have
 cert="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' "$tmp/apk-verify.txt")"
 [ "$cert" = "$pin" ] ||
   die "$apk is signed by certificate '${cert:-none}', not keys/android-cert.sha256 ($pin); refusing"
-echo "$apk: v3, signed by the pinned certificate $cert"
+# And it is this release of this app (the owner's key also signed older releases).
+badging="$("$aapt2" dump badging "$tmp/apk/$apk" 2> /dev/null | sed -n 1p)" || die "aapt2 could not read $apk; refusing"
+apk_id="$(sed -nE "s/^package: name='([^']*)'.*/\\1/p" <<< "$badging")"
+apk_version="$(sed -nE "s/^package: .* versionName='([^']*)'.*/\\1/p" <<< "$badging")"
+[ "$apk_id" = dev.silas.vault ] || die "$apk is package '${apk_id:-?}', not dev.silas.vault; refusing"
+[ "$apk_version" = "$version" ] || die "$apk has versionName '${apk_version:-?}', not $version; refusing"
+echo "$apk: v3, signed by the pinned certificate $cert, dev.silas.vault $apk_version"
 
 echo "SHA256SUMS of $tag (draft):"
 echo

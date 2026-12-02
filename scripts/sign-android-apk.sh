@@ -11,11 +11,15 @@
 # 2. Downloads SHA256SUMS and vault-android-<version>-unsigned.apk and checks the APK's
 #    hash against its one SHA256SUMS line (as CI wrote it).
 # 3. Checks where the APK comes from, independently of the draft (whose assets anyone with
-#    write access to the repository could replace): its GitHub artifact attestation must
-#    say release.yml built it from refs/tags/<tag> (gh attestation verify; with --bundle,
-#    from a bundle downloaded beforehand, and with --trusted-root also without fetching
-#    Sigstore's trust root). And what it is: aapt2 dump badging must say package
-#    dev.silas.vault and versionName <version>.
+#    write access to the repository could replace) and of the remote tag (which they could
+#    move): the commit is the one the owner's local tag <tag> names in this clone (a signed
+#    tag must verify with git tag -v), the remote tag must name the same commit, and the
+#    APK's GitHub artifact attestation must have been made by exactly
+#    https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/<tag> from that
+#    commit (gh attestation verify --cert-identity --source-digest; with --bundle, from a
+#    bundle downloaded beforehand, and with --trusted-root also without fetching Sigstore's
+#    trust root). And what it is: aapt2 dump badging must say package dev.silas.vault and
+#    versionName <version>.
 # 4. Signs it: apksigner sign --ks <keystore> with v2 and v3 enabled, v1 and v4 off
 #    (minSdk 30 needs no v1; no v4 file). apksigner asks for the keystore password. For a
 #    minSdk of 28 or more apksigner writes only the v3 signature: every device that can
@@ -87,10 +91,36 @@ esac
 apksigner="${APKSIGNER:-apksigner}"
 aapt2="${AAPT2:-aapt2}"
 zipalign="${ZIPALIGN:-zipalign}"
-for tool in gh "$apksigner" "$aapt2" "$zipalign"; do
+for tool in git gh "$apksigner" "$aapt2" "$zipalign"; do
   command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner, aapt2, zipalign: Android SDK build-tools; or set APKSIGNER, AAPT2, ZIPALIGN)"
 done
 gh auth status > /dev/null 2>&1 || die "gh is not logged in to GitHub; run: gh auth login"
+
+# The commit to sign for: the one the owner's own tag names in this clone, not whatever
+# the remote tag points to now.
+commit="$(git -C "$root" rev-parse --verify --quiet "refs/tags/$tag^{commit}")" ||
+  die "no local tag $tag in $root: fetch or create it (git fetch origin tag $tag), check it is the commit you reviewed, then run this again"
+if [ "$(git -C "$root" cat-file -t "refs/tags/$tag")" = tag ] &&
+  git -C "$root" cat-file -p "refs/tags/$tag" | grep -q -- '-----BEGIN '; then
+  tag_log="$(git -C "$root" tag -v "$tag" 2>&1)" || {
+    printf '%s\n' "$tag_log" >&2
+    die "tag $tag is signed but its signature does not verify (git tag -v; configure the key, e.g. gpg.ssh.allowedSignersFile); nothing was signed"
+  }
+  echo "tag signature: verified (git tag -v $tag); commit $commit"
+else
+  echo "note: tag $tag is not signed: only this clone's tag vouches for commit $commit; check it is the commit you reviewed (git log -1 $commit)"
+fi
+remote="$(gh api "repos/$REPO/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha')" ||
+  die "could not read the remote tag $tag"
+for _ in 1 2 3; do
+  case "$remote" in
+    "tag "*) remote="$(gh api "repos/$REPO/git/tags/${remote#tag }" --jq '.object.type + " " + .object.sha')" ||
+      die "could not read the remote tag object of $tag" ;;
+    *) break ;;
+  esac
+done
+[ "$remote" = "commit $commit" ] ||
+  die "the remote tag $tag names '${remote#commit }', but your local tag names $commit (moved?); nothing was signed"
 
 is_draft="$(gh release view "$tag" --repo "$REPO" --json isDraft --jq .isDraft)" ||
   die "release $tag not found"
@@ -125,15 +155,18 @@ got="$(sha256_file "$tmp/dl/$unsigned")"
 echo "$unsigned matches SHA256SUMS ($got)"
 
 # Provenance, independent of the draft: the attestation release.yml made for this file.
+# --cert-identity is exact (gh's --signer-workflow matches a prefix: release.yml.yml
+# would pass); --source-digest binds it to the commit checked above.
 att=(gh attestation verify "$tmp/dl/$unsigned" --repo "$REPO"
-  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$tag")
+  --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$tag"
+  --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners)
 if [ -n "$bundle" ]; then att+=(--bundle "$bundle"); fi
 if [ -n "$trusted_root" ]; then att+=(--custom-trusted-root "$trusted_root"); fi
 if ! "${att[@]}" > "$tmp/attestation.log" 2>&1; then
   cat "$tmp/attestation.log" >&2
-  die "$unsigned has no valid attestation from release.yml at refs/tags/$tag (replaced on the draft?); nothing was signed"
+  die "$unsigned has no valid attestation from release.yml at refs/tags/$tag, commit $commit (replaced on the draft?); nothing was signed"
 fi
-echo "attestation: built by release.yml from refs/tags/$tag"
+echo "attestation: built by release.yml from refs/tags/$tag at commit $commit"
 
 # Identity: the permanent application id and this release's version.
 badging="$("$aapt2" dump badging "$tmp/dl/$unsigned" 2> /dev/null | sed -n 1p)" ||
