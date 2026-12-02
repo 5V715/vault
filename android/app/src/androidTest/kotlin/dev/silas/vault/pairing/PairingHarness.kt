@@ -36,6 +36,7 @@ import java.net.URLEncoder
 import javax.crypto.Cipher
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import uniffi.vault_ffi.HighWaterStore
 
 const val APP = "todo"
 const val ORIGIN = "https://todo.example"
@@ -142,8 +143,11 @@ class PairingHarness {
     val replicaDir: File get() = File(context.noBackupFilesDir, "replica-test")
     private var scenario: ActivityScenario<MainActivity>? = null
 
-    /** [fresh]: a new vault; otherwise the one an earlier phase (process) left. */
-    fun open(fresh: Boolean, replication: Boolean = false) {
+    /**
+     * [fresh]: a new vault; otherwise the one an earlier phase (process) left.
+     * [wrapHighWater] puts a stand-in around the sealed high-water store.
+     */
+    fun open(fresh: Boolean, replication: Boolean = false, wrapHighWater: (HighWaterStore) -> HighWaterStore = { it }) {
         val port = InstrumentationRegistry.getArguments().getString("standIn")
             ?: throw AssertionError("no browser stand-in: run with -Pandroid.testInstrumentationRunnerArguments.standIn=<control port> (see android/ci/connected-test.sh)")
         standIn = StandIn(port.toInt())
@@ -151,7 +155,7 @@ class PairingHarness {
         app.sweepOnce()
         if (fresh) File(context.noBackupFilesDir, "vaults").deleteRecursively()
         keys = VaultKeys(context, requireAuth = false)
-        storage = VaultStorage(context, keys)
+        storage = VaultStorage(context, keys, wrapHighWater)
         locks = VaultLocks()
         // As the app wires it: a deleted vault's jobs are cancelled by the delete itself.
         manager = VaultManager(storage, keys, locks = locks, onDeleted = { jobs.cancelAll(it) })

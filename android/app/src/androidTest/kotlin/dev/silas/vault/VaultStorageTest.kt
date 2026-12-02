@@ -42,6 +42,7 @@ import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.vault_ffi.FfiException
 import uniffi.vault_ffi.NamedReplica
 import uniffi.vault_ffi.ReplicaOutcomeFfi
 import uniffi.vault_ffi.ReplicaTarget
@@ -239,6 +240,35 @@ class VaultStorageTest {
         assertArrayEquals(before, after)
         before.fill(0)
         after.fill(0)
+    }
+
+    /** Final review M2: the plaintext CRK never waits for the user at the prompt. */
+    @Test
+    fun the_crk_exists_only_after_the_prompt() = runBlocking<Unit> {
+        // Create: at the prompt there is no container yet, so no CRK.
+        var containerAtPrompt: Boolean? = null
+        val creating = object : UserPresence {
+            override suspend fun authenticate(title: String, cipher: Cipher): Cipher? {
+                containerAtPrompt = storage.vaultsRoot.listFiles().orEmpty().any { File(it, "container/header").exists() }
+                return cipher
+            }
+
+            override suspend fun confirm(title: String): Boolean = true
+        }
+        val created = createComplete(presence = creating)
+        assertEquals(false, containerAtPrompt)
+        // Re-wrap: the recovery key is used (and the CRK taken) only after the
+        // prompt passed, so even a wrong key is reported after it.
+        val p = AutoPresence()
+        try {
+            manager.rewrap(created.dir, "not a recovery key", p)
+            fail("re-wrapped with a wrong recovery key")
+        } catch (e: FfiException) {
+            assertEquals(1, p.prompts)
+        }
+        assertTrue("still needs a re-wrap", manager.needsRewrap(created.dir))
+        manager.rewrap(created.dir, created.recoveryKey, AutoPresence())
+        assertFalse(manager.needsRewrap(created.dir))
     }
 
     @Test

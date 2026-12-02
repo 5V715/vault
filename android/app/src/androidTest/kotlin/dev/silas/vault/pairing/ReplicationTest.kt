@@ -27,6 +27,11 @@ import dev.silas.vault.core.ReplicationStatus
 import dev.silas.vault.core.Trigger
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -257,6 +262,60 @@ class ReplicationTest {
         h.awaitState("the approval prompt") { it is State.AwaitingApproval }
         h.coordinator.deny()
         h.awaitEnded()
+    }
+
+    /** Final review M3: a run that got the vault after the pairing looked for runs. */
+    @Test
+    fun a_run_gives_way_to_a_pairing_scanned_while_it_waited_for_the_vault() {
+        addLocalReplica()
+        scheduler.cancelAll()
+        val checks = AtomicInteger()
+        val scanned = AtomicBoolean(false)
+        val r = Replicator(
+            h.storage, h.manager, h.settings, h.locks, h.jobs,
+            sessionActive = { checks.incrementAndGet(); scanned.get() },
+            network = { Network.Unmetered }, deviceLocked = { false },
+        )
+        val lock = h.locks.of(h.dir.id)
+        assertTrue(lock.tryLock())
+        val run = CoroutineScope(Dispatchers.IO).async { r.run(h.dir.id, Trigger.Periodic) }
+        try {
+            // Past its gate (no session then), the run waits for the vault...
+            h.awaitTrue("the run past its gate") { checks.get() >= 1 }
+            Thread.sleep(500)
+            // ...when the user scans a code for it.
+            scanned.set(true)
+        } finally {
+            lock.unlock()
+        }
+        val report = runBlocking { run.await() }
+        assertTrue("$report", report is Replicator.Report.Waiting && report.gate == Gate.WaitForSessionEnd)
+        assertEquals("nothing pushed", emptyList<String>(), replicaFiles())
+        assertEquals(ReplicationStatus.State.Never, status().state)
+        assertFalse("the vault is free for the pairing", lock.isLocked)
+    }
+
+    /** Task 7 N2: loading the vault list again doesn't stop a running periodic job. */
+    @Test
+    fun rescheduling_keeps_a_running_periodic_job() {
+        addLocalReplica()
+        forceRun(JobKind.Periodic)
+        val first = h.awaitValue("a first run") { status().lastOkMs }
+        Thread.sleep(1_000) // the first job has finished too
+        val lock = h.locks.of(h.dir.id)
+        assertTrue(lock.tryLock())
+        try {
+            // The next run starts and waits for the vault (held here)...
+            forceRun(JobKind.Periodic)
+            Thread.sleep(3_000)
+            // ...while the vault list loads again (MainActivity does this on every load).
+            h.replicator.ensureScheduled(listOf(h.dir))
+            assertNotNull(pending(JobKind.Periodic))
+        } finally {
+            lock.unlock()
+        }
+        // The run was not stopped: it gets the vault and records its success.
+        h.awaitValue("the second run") { status().lastOkMs?.takeIf { it > first } }
     }
 
     @Test
