@@ -21,9 +21,10 @@
 //!
 //! Rust copies incoming secrets into `Zeroizing` buffers at once and wipes
 //! them after use; outgoing ones are built from zeroizing copies. The byte
-//! buffers UniFFI itself allocates to carry them across are freed without
-//! wiping (a UniFFI limitation): Kotlin wipes its `ByteArray`s after use.
-//! Nothing here logs secrets.
+//! buffers UniFFI itself allocates to carry them across are out of reach of
+//! `Zeroizing`: the global allocator ([`wipe_alloc`]) zeroes them, like every
+//! freed block, before the memory is reused. Kotlin wipes its `ByteArray`s
+//! after use. Nothing here logs secrets.
 //!
 //! Async calls run on a tokio runtime owned by the factory; cancelling the
 //! Kotlin coroutine aborts the Rust task.
@@ -37,6 +38,12 @@ mod replica;
 mod runtime;
 mod state;
 mod types;
+mod wipe_alloc;
+
+/// Every freed heap block is wiped first (see [`wipe_alloc`]).
+#[global_allocator]
+static ALLOCATOR: wipe_alloc::WipeOnFree<std::alloc::System> =
+    wipe_alloc::WipeOnFree(std::alloc::System);
 
 #[cfg(test)]
 mod tests;

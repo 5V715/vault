@@ -197,30 +197,39 @@ impl Approver for Bridge {
     }
 }
 
-/// [`SessionObserver`] feeding new high-water marks to the persisting task
-/// and approvals to the listeners.
+/// [`SessionObserver`] feeding new high-water marks into the vault's state
+/// (at once, in memory) and the saving task, and approvals to the listeners.
 pub(crate) struct Watch {
     shared: Arc<Shared>,
-    marks: mpsc::UnboundedSender<HighWater>,
+    save: mpsc::UnboundedSender<()>,
+}
+
+/// Saves `state` off the runtime's workers (the store is a blocking Kotlin
+/// call). A failure leaves the change in memory for the next save.
+pub(crate) async fn flush(state: &Arc<StateCell>) -> Result<(), FfiError> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || state.flush())
+        .await
+        .unwrap_or_else(|_| Err(FfiError::internal("store task panicked")))
 }
 
 impl Watch {
-    /// The observer, plus the task that saves every new mark in order.
+    /// The observer, plus the task that saves the state after new marks.
     pub(crate) fn start(rt: &OwnedRuntime, shared: Arc<Shared>) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<HighWater>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
         let state = shared.state.clone();
         rt.handle().spawn(async move {
-            while let Some(hw) = rx.recv().await {
-                let state = state.clone();
-                let saved = tokio::task::spawn_blocking(move || state.update(|s| s.raise(hw)))
-                    .await
-                    .unwrap_or_else(|_| Err(FfiError::internal("store task panicked")));
-                if saved.is_err() {
-                    tracing::warn!(seq = hw.seq, "vault-ffi: saving the high-water mark failed");
+            while rx.recv().await.is_some() {
+                // One save covers every mark reported meanwhile.
+                while rx.try_recv().is_ok() {}
+                if flush(&state).await.is_err() {
+                    // Kept in memory and retried (flush_state, the next mark,
+                    // flush_pending_states); the error text comes from the app.
+                    tracing::warn!("vault-ffi: saving the vault state failed; kept for a retry");
                 }
             }
         });
-        Arc::new(Self { shared, marks: tx })
+        Arc::new(Self { shared, save: tx })
     }
 }
 
@@ -240,7 +249,10 @@ impl SessionObserver for Watch {
     }
 
     fn high_water(&self, hw: HighWater) {
-        let _ = self.marks.send(hw);
+        // In memory at once: a handle opened next (same cell) sees it even
+        // before it is saved.
+        self.shared.state.apply(|s| s.raise(hw));
+        let _ = self.save.send(());
     }
 }
 
@@ -301,9 +313,15 @@ impl std::fmt::Debug for VaultHandle {
 impl Drop for VaultHandle {
     /// A released handle locks its vault: sessions end and the container and
     /// its keys are dropped (sessions would otherwise keep the server alive).
+    /// Its state is saved after (`Drop` can't wait: call `lock()` first; a
+    /// failed save stays with the factory for `flush_pending_states`).
     fn drop(&mut self) {
         let server = self.server.clone();
-        self.rt.handle().spawn(async move { server.lock().await });
+        let state = self.shared.state.clone();
+        self.rt.handle().spawn(async move {
+            server.lock().await;
+            let _ = flush(&state).await;
+        });
     }
 }
 
@@ -369,13 +387,17 @@ impl VaultHandle {
                 }
                 let floor = this.shared.state.get().high_water;
                 let container = Container::open_with_crk(this.primary.clone(), key, floor).await?;
-                this.server.unlock(container).await;
-                let result = this.server.compact_now().await;
-                // Locked again whatever the compaction did.
-                this.server.lock().await;
+                // The session check and the compaction are one step in
+                // vault-server (an approval can't slip in between); the
+                // vault stays locked whatever happens.
+                let result = this.server.compact_with(container).await;
+                // The new mark is saved (or kept for a retry) before this returns.
+                if flush(&this.shared.state).await.is_err() {
+                    tracing::warn!("vault-ffi: saving the vault state failed; kept for a retry");
+                }
                 match result? {
                     Some(seq) => Ok(seq),
-                    None => Err(FfiError::busy("a session started; not compacted")),
+                    None => Err(FfiError::busy("a session is active")),
                 }
             })
             .await
@@ -402,16 +424,31 @@ impl VaultHandle {
 
     /// End every session, discard uncommitted writes and drop the container
     /// with its keys. The vault keeps pairing (locked): the next approval
-    /// must bring the CRK again.
+    /// must bring the CRK again. Returns once the vault's state (every mark
+    /// committed so far) is saved, or its save failed: then it is kept for a
+    /// retry ([`Self::flush_state`], [`crate::VaultFactory::flush_pending_states`]).
     pub async fn lock(self: Arc<Self>) {
         let this = self.clone();
         let _ = self
             .rt
             .run(async move {
                 this.server.lock().await;
+                let _ = flush(&this.shared.state).await;
                 Ok(())
             })
             .await;
+    }
+
+    /// Save the vault's anti-rollback state now (waiting for a save in
+    /// flight). Fails if it can't be saved (K_bg refuses while the phone is
+    /// locked); the state is then kept in memory and saved by the next
+    /// flush or [`crate::VaultFactory::flush_pending_states`]. The app calls
+    /// this before it releases the vault to another handle.
+    pub async fn flush_state(self: Arc<Self>) -> Result<(), FfiError> {
+        let this = self.clone();
+        self.rt
+            .run(async move { flush(&this.shared.state).await })
+            .await
     }
 
     /// Dial the relay named in the scanned pairing code `qr` and run the

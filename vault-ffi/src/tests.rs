@@ -1212,7 +1212,9 @@ async fn bg_replication_refuses_rollback() {
     assert!(matches!(r, Err(FfiError::RollbackDetected { .. })), "{r:?}");
     assert_eq!(replica_manifest(), synced, "nothing was pushed");
     // Same seq as the mark but another manifest: a fork, refused too. (The
-    // handle reads the saved state when it is opened.)
+    // handle reads the saved state when it is opened. A factory never lowers
+    // the marks it holds, so a lowered saved state is seen by a new one, as
+    // in a new process.)
     drop(h);
     saved_with(&st, |p| {
         p.high_water = Some(HighWater {
@@ -1220,6 +1222,7 @@ async fn bg_replication_refuses_rollback() {
             hash: [7; 32],
         })
     });
+    let f = factory();
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
     let r = h.clone().replicate(mk.clone(), vec![target()]).await;
     assert!(matches!(r, Err(FfiError::RollbackDetected { .. })), "{r:?}");
@@ -1229,6 +1232,7 @@ async fn bg_replication_refuses_rollback() {
     // reported diverged and left alone (existing behaviour).
     drop(h);
     saved_with(&st, |p| p.high_water = Some(hw1));
+    let f = factory();
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
     let res = h.clone().replicate(mk, vec![target()]).await.unwrap();
     assert!(
@@ -1347,4 +1351,251 @@ async fn listener_error_ignored() {
             assert_eq!(wait_ended(&listener).await, EndReasonFfi::Closed);
         })
         .await;
+}
+
+// ---------- final review I1: the anti-rollback state is persisted reliably ----------
+
+/// [`MemStore`] behind a K_bg stand-in: saves take `delay` (a StrongBox seal),
+/// and while `down` (the phone is locked: K_bg refuses) loads and saves fail.
+struct GatedStore {
+    mem: Arc<MemStore>,
+    delay: Duration,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl GatedStore {
+    fn new(mem: &Arc<MemStore>, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            mem: mem.clone(),
+            delay,
+            down: false.into(),
+        })
+    }
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+    fn refused(&self) -> Result<(), FfiError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(FfiError::Callback {
+                detail: "K_bg needs an unlocked device".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl HighWaterStore for GatedStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, FfiError> {
+        self.refused()?;
+        self.mem.load()
+    }
+    fn save(&self, state: Vec<u8>) -> Result<(), FfiError> {
+        std::thread::sleep(self.delay);
+        self.refused()?;
+        self.mem.save(state)
+    }
+}
+
+fn hw(seq: u64) -> HighWater {
+    HighWater {
+        seq,
+        hash: [seq as u8; 32],
+    }
+}
+
+fn record(seq: u64) -> vault_container::replicate::ReplicaRecord {
+    vault_container::replicate::ReplicaRecord {
+        last_seen: Some(hw(seq)),
+        ..Default::default()
+    }
+}
+
+fn rid(s: &str) -> vault_container::replicate::ReplicaId {
+    vault_container::replicate::ReplicaId(s.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_waits_for_pending_state_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let mem = store();
+    let st = GatedStore::new(&mem, Duration::from_millis(300));
+    let c = f
+        .create(path_str(&dir), APP.into(), ORIGIN.into(), st.clone())
+        .await
+        .unwrap();
+    let crk = c.crk.clone();
+    let h = c.handle;
+    // A commit's mark is saved in the background (slowly)...
+    let seq = h.clone().compact().await.unwrap();
+    // ...and lock() returns only once it is.
+    h.clone().lock().await;
+    assert_eq!(mem.seq(), Some(seq), "saved when lock() returns");
+    h.clone().flush_state().await.unwrap();
+
+    // compact_with_crk saves its mark before it returns, too.
+    let seq = h.clone().compact_with_crk(crk).await.unwrap();
+    assert_eq!(mem.seq(), Some(seq), "saved when compact_with_crk returns");
+}
+
+/// Scenario A of the final review: a session's last save still in flight
+/// while the next handle (a replication run) opens the vault. Neither the
+/// floor nor the replica marks may be lost, whichever save lands last.
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_of_one_vault_share_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let rep = tmp.path().join("replica");
+    let f = factory();
+    let mem = store();
+    let st = GatedStore::new(&mem, Duration::from_millis(300));
+    let c = f
+        .create(path_str(&dir), APP.into(), ORIGIN.into(), st.clone())
+        .await
+        .unwrap();
+    let mk = c.manifest_key.clone();
+    let h1 = c.handle;
+    let seq = h1.clone().compact().await.unwrap();
+    // h1's save is still running: a replication opens the vault meanwhile.
+    let h2 = f.open(path_str(&dir), st.clone()).await.unwrap();
+    assert_eq!(h2.clone().stats().await.unwrap().seq, Some(seq));
+    let res = h2
+        .clone()
+        .replicate(
+            mk,
+            vec![NamedReplica {
+                id: "r1".into(),
+                target: ReplicaTarget::Local {
+                    path: path_str(&rep),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(res[0].outcome, ReplicaOutcomeFfi::Synced { seq: s, .. } if s == seq),
+        "{res:?}"
+    );
+    h1.clone().lock().await;
+    h2.clone().lock().await;
+    drop((h1, h2));
+    // Whatever was still in flight has landed by now.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let saved = mem.state();
+    assert_eq!(saved.high_water.map(|h| h.seq), Some(seq), "floor kept");
+    assert_eq!(
+        saved.replicas.replicas[&rid("r1")].last_seen.map(|m| m.seq),
+        Some(seq),
+        "replica mark kept"
+    );
+}
+
+#[test]
+fn state_updates_never_lower_marks() {
+    let mem = store();
+    // Another writer already saved newer marks.
+    let newer = Persisted {
+        high_water: Some(hw(5)),
+        replicas: vault_container::replicate::ReplicaState {
+            replicas: [(rid("r1"), record(5)), (rid("r2"), record(2))].into(),
+            restored_floor: Some(hw(2)),
+        },
+    };
+    mem.save(newer.encode().unwrap()).unwrap();
+    // This writer's view is older.
+    let cell = crate::state::StateCell::with(
+        mem.clone(),
+        Persisted {
+            high_water: Some(hw(3)),
+            replicas: vault_container::replicate::ReplicaState {
+                replicas: [(rid("r1"), record(3))].into(),
+                restored_floor: None,
+            },
+        },
+    );
+    cell.update(|p| {
+        p.high_water = Some(hw(4));
+        p.replicas.replicas.insert(rid("r1"), record(4));
+        p.replicas.replicas.insert(rid("r3"), record(1));
+    })
+    .unwrap();
+    let check = |p: &Persisted| {
+        assert_eq!(p.high_water, Some(hw(5)));
+        assert_eq!(p.replicas.restored_floor, Some(hw(2)));
+        let seen = |id: &str| p.replicas.replicas[&rid(id)].last_seen.map(|m| m.seq);
+        assert_eq!(
+            (seen("r1"), seen("r2"), seen("r3")),
+            (Some(5), Some(2), Some(1))
+        );
+    };
+    check(&mem.state());
+    check(&cell.get());
+    // Not even this writer's own update can lower a mark.
+    cell.update(|p| {
+        p.high_water = Some(hw(1));
+        p.replicas.replicas.clear();
+        p.replicas.restored_floor = None;
+    })
+    .unwrap();
+    check(&mem.state());
+    check(&cell.get());
+}
+
+/// Scenario B of the final review: commits while the phone is locked (the
+/// "lock on screen off" setting is off) can't be saved; they are kept and
+/// saved once the phone is unlocked, even after the session's handle is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_state_saves_are_kept_and_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let mem = store();
+    let st = GatedStore::new(&mem, Duration::ZERO);
+    let c = f
+        .create(path_str(&dir), APP.into(), ORIGIN.into(), st.clone())
+        .await
+        .unwrap();
+    let h = c.handle;
+    st.set_down(true);
+    let seq = h.clone().compact().await.unwrap();
+    h.clone().lock().await;
+    let r = h.clone().flush_state().await;
+    assert!(r.is_err(), "the failure is reported: {r:?}");
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mem.seq(), Some(0), "nothing could be saved yet");
+    let r = f.flush_pending_states().await;
+    assert!(r.is_err(), "still locked: {r:?}");
+
+    // The phone is unlocked.
+    st.set_down(false);
+    f.flush_pending_states().await.unwrap();
+    assert_eq!(mem.seq(), Some(seq));
+    f.flush_pending_states().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_state_reaches_the_next_handle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let mem = store();
+    let st = GatedStore::new(&mem, Duration::ZERO);
+    let c = f
+        .create(path_str(&dir), APP.into(), ORIGIN.into(), st.clone())
+        .await
+        .unwrap();
+    let h = c.handle;
+    st.set_down(true);
+    let seq = h.clone().compact().await.unwrap();
+    h.clone().lock().await;
+    drop(h);
+    st.set_down(false);
+    // The next handle (say a replication run after unlock) has the floor the
+    // failed save left, and saving anything saves it too.
+    let h = f.open(path_str(&dir), st.clone()).await.unwrap();
+    assert_eq!(h.clone().stats().await.unwrap().seq, Some(seq));
+    h.clone().lock().await;
+    assert_eq!(mem.seq(), Some(seq));
 }

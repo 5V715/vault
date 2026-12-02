@@ -1670,3 +1670,59 @@ async fn compact_now_ignores_policy_but_not_sessions() {
     s.lock().await;
     assert_eq!(s.compact_now().await.unwrap(), None, "locked");
 }
+
+/// The host's "compact now" on a locked vault (`compact_with`): one step under
+/// the container lock, so an approval can't slip in between the session check
+/// and the compaction (final review M7).
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_with_is_atomic_against_sessions() {
+    let relay = relay().await;
+    let backend: SharedBackend = Arc::new(MemoryBackend::new());
+    let rec = Arc::new(Recorder::default());
+    // A policy that never compacts on its own.
+    let (s, rk) = server_on(
+        backend.clone(),
+        Auto::new(true),
+        observed(&rec, policy(usize::MAX, 2.0, usize::MAX)),
+    )
+    .await;
+    let reopen = || async {
+        Container::open_with_recovery(backend.clone(), &rk, None)
+            .await
+            .unwrap()
+            .0
+    };
+    let (mut b, h) = open(&s, &relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    // A staged write of the active session.
+    assert_eq!(b.call(put(b"staged", b"kept")).await, ResponseBody::Ok);
+    let other = reopen().await;
+    assert_eq!(
+        s.compact_with(other).await.unwrap(),
+        None,
+        "refused: a session is active"
+    );
+    assert_eq!(s.active_session(), Some(h.id()), "the session goes on");
+    assert!(!s.is_locked());
+    // Its staged write was not discarded.
+    assert!(matches!(
+        b.call(RequestBody::Commit).await,
+        ResponseBody::Committed { .. }
+    ));
+    assert_eq!(
+        b.call(get(b"staged")).await,
+        ResponseBody::Value(Some(b"kept".to_vec()))
+    );
+    close(&mut b, h).await;
+    s.lock().await;
+
+    // Locked and no session: compacted, the mark reported, and still locked.
+    let c = reopen().await;
+    let before = c.stats().segments;
+    assert!(before > 1);
+    let seq = s.compact_with(c).await.unwrap().expect("compacted");
+    assert!(s.is_locked());
+    assert_eq!(rec.marks.lock().unwrap().last().unwrap().seq, seq);
+    let c = reopen().await;
+    assert_eq!((c.seq(), c.stats().segments), (seq, 1));
+}

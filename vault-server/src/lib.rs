@@ -758,6 +758,43 @@ impl VaultServer {
         compact(&self.inner, true).await
     }
 
+    /// The host's "compact now" while locked: compact `container` (opened by
+    /// the host, e.g. with the CRK) and drop it, leaving the vault locked.
+    /// The session check and the compaction happen in one step under the
+    /// container lock, so an approval can't unlock the vault in between. A
+    /// container installed without an active session is dropped first (its
+    /// uncommitted writes discarded, as by [`VaultServer::lock`]). Returns the
+    /// new manifest seq, or `None` (nothing done, `container` dropped) while
+    /// a session is active.
+    pub async fn compact_with(
+        &self,
+        mut container: VaultContainer,
+    ) -> Result<Option<u64>, vault_container::Error> {
+        let mut guard = self.inner.container.lock().await;
+        if self.inner.state().active.is_some() {
+            return Ok(None);
+        }
+        if let Some(mut old) = guard.take() {
+            let mut hw = self.inner.last_high_water();
+            *hw = newer(Some(old.high_water()), *hw);
+            drop(hw);
+            old.discard_pending();
+        }
+        self.inner.locked.store(true, Ordering::SeqCst);
+        let result = container.compact().await;
+        let mark = container.high_water();
+        {
+            let mut hw = self.inner.last_high_water();
+            *hw = newer(Some(mark), *hw);
+        }
+        drop(container);
+        let seq = result?;
+        self.inner.notify_high_water(mark);
+        tracing::info!(seq, "vault container compacted (locked)");
+        drop(guard);
+        Ok(Some(seq))
+    }
+
     /// The manifest key (`Subkeys::manifest`) of the open container, or `None`
     /// while locked. With it alone a holder can replicate the sealed container
     /// (read `seq` and segment ids, copy objects) but neither read vault data

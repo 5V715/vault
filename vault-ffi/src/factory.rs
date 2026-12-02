@@ -17,7 +17,7 @@ use crate::error::FfiError;
 use crate::handle::{Bridge, Shared, VaultHandle, Watch};
 use crate::replica::backend_for;
 use crate::runtime::OwnedRuntime;
-use crate::state::{Persisted, StateCell};
+use crate::state::{Persisted, StateCell, StateRegistry};
 use crate::types::{
     CreatedVault, FactoryConfig, HighWaterStore, OfferInfo, ReplicaTarget, RestoredVault,
 };
@@ -29,6 +29,9 @@ pub struct VaultFactory {
     config: FactoryConfig,
     /// `config.idle_timeout_secs`, changeable later ([`VaultFactory::set_idle_timeout_secs`]).
     idle_timeout_secs: Arc<std::sync::Mutex<Option<u64>>>,
+    /// One anti-rollback state per vault directory, shared by its handles
+    /// (the app has one factory per process).
+    states: Arc<StateRegistry>,
 }
 
 impl std::fmt::Debug for VaultFactory {
@@ -164,7 +167,29 @@ impl VaultFactory {
             rt: OwnedRuntime::new()?,
             idle_timeout_secs: Arc::new(std::sync::Mutex::new(config.idle_timeout_secs)),
             config,
+            states: Arc::default(),
         }))
+    }
+
+    /// Save every vault state whose save failed (K_bg refuses while the phone
+    /// is locked; the app calls this when the phone is unlocked), including
+    /// those of vaults whose handles are closed. Fails if any can't be saved
+    /// yet (it stays kept for the next try). State is kept in memory only:
+    /// process death loses what was never saved.
+    pub async fn flush_pending_states(&self) -> Result<(), FfiError> {
+        let states = self.states.clone();
+        self.rt
+            .run(async move {
+                let mut first = Ok(());
+                for cell in states.dirty() {
+                    let r = crate::handle::flush(&cell).await;
+                    if first.is_ok() {
+                        first = r;
+                    }
+                }
+                first
+            })
+            .await
     }
 
     /// Change the idle timeout (`None`: none). Handles opened from now on use
@@ -225,7 +250,8 @@ impl VaultFactory {
                     },
                 );
                 state.save()?;
-                let handle = this.build(backend, Some(c), state).await?;
+                let handle = this.build(backend, Some(c), state.clone()).await?;
+                this.states.insert(&path, state)?;
                 cleanup.armed = false;
                 Ok(CreatedVault {
                     handle,
@@ -249,7 +275,7 @@ impl VaultFactory {
         self.rt
             .run(async move {
                 let path = existing_vault(&dir)?;
-                let state = StateCell::load_existing(store)?;
+                let state = this.states.open(&path, store)?;
                 let backend: SharedBackend = Arc::new(LocalBackend::open(&path).await?);
                 this.build(backend, None, state).await
             })
@@ -319,7 +345,8 @@ impl VaultFactory {
                     },
                 );
                 state.save()?;
-                let handle = this.build(backend, Some(c), state).await?;
+                let handle = this.build(backend, Some(c), state.clone()).await?;
+                this.states.insert(&path, state)?;
                 cleanup.armed = false;
                 Ok(RestoredVault { handle, seq })
             })
@@ -338,11 +365,12 @@ impl VaultFactory {
         store: Arc<dyn HighWaterStore>,
     ) -> Result<Vec<u8>, FfiError> {
         let rk_text = Zeroizing::new(recovery_key);
+        let states = self.states.clone();
         self.rt
             .run(async move {
                 let rk = parse_recovery_key(rk_text)?;
                 let path = existing_vault(&dir)?;
-                let state = StateCell::load_existing(store)?;
+                let state = states.open(&path, store)?;
                 let backend = LocalBackend::open(&path).await?;
                 let floor = state.get().high_water;
                 let (c, crk) = Container::open_with_recovery(backend, &rk, floor).await?;
@@ -362,6 +390,7 @@ impl VaultFactory {
             rt: self.rt.clone(),
             config: self.config.clone(),
             idle_timeout_secs: self.idle_timeout_secs.clone(),
+            states: self.states.clone(),
         })
     }
 }
