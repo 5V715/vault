@@ -20,6 +20,11 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 - [ ] **Signing keystore** created offline and backed up; `keys/android-cert.sha256`
       committed; the fingerprint published outside the repository
       ([`docs/android.md`](android.md), "Releases").
+- [ ] **Release chain dry run** on a pre-release tag (for example `v0.1.0-rc.1`):
+      `scripts/sign-android-apk.sh` passes the real `gh attestation verify` (exact
+      certificate identity, source ref and digest), the package and version checks, and
+      signs; then the draft is deleted ([`docs/android.md`](android.md), "Before the
+      first release", step 5).
 
 ## 1. Install and update
 
@@ -116,6 +121,11 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 - [ ] **Foreground service with the screen off** (screen-off lock **off**): start a
       session, turn the screen off, wait 5 min, use the web app from the laptop: it
       still works.
+- [ ] **Anti-rollback record after a screen-off session** (screen-off lock **off**):
+      with the screen off and the phone locked, write something from the laptop, end the
+      session there, then unlock the phone. Expected: the vault's screen shows the
+      session's last version (seq), and a replication afterwards (Replicate now) syncs
+      that version without a rollback warning.
 - [ ] **Doze, about 30 min**: the same with the phone lying still, unplugged, screen off,
       for 30 minutes (or force it: `adb shell dumpsys battery unplug; adb shell dumpsys
       deviceidle force-idle`, then `adb shell dumpsys deviceidle unforce; adb shell

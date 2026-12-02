@@ -134,7 +134,13 @@ A locked vault holds no key in memory; the browser must pair again (scan and app
 
 - **Stop** in the notification or in the app locks the vault at once.
 - **Screen off** locks every vault (Settings: "Lock every vault when the screen turns
-  off", on by default).
+  off", on by default). With the setting off, a session goes on while the phone is
+  locked. Its commits are written to the vault as usual, but the anti-rollback record
+  (sealed with a key Android only lets the app use while the phone is unlocked) can't be
+  updated then: the app keeps the new record in memory and saves it as soon as the phone
+  is unlocked, even if the session has ended by then. If the app's process dies before
+  that unlock, the record stays at what it was when the phone locked. The vault's data
+  is not affected; only the rollback check is weaker until the next save.
 - **Idle timeout** (Settings, default 15 min, 1 to 240 min): a
   session with no browser request for that long ends and locks. It is one setting for
   the whole app. A change applies to every session started afterwards and whenever no
@@ -279,7 +285,13 @@ is hidden: allow it.
 
 - Plaintext vault data, root keys, recovery keys and replica credentials exist only in
   memory, in the Keystore, or encrypted (container, sealed files). No logs, no backups,
-  no screenshots.
+  no screenshots. The native library wipes every block of memory it frees, including
+  the buffers that carry keys between Kotlin and Rust; the app wipes its own key arrays
+  after use. Strings (recovery keys, replica passwords) and copies inside the Java
+  runtime can't be wiped reliably: they live until the garbage collector reuses them.
+- The plaintext root key is produced only after the fingerprint/PIN prompt that
+  protects it has passed (create, restore, re-wrap), and is wrapped and wiped at once.
+  A re-wrap therefore asks for the prompt before it checks the recovery key.
 - Each vault has two Keystore keys: the **unlock key** (AES-256-GCM, a fingerprint or
   PIN for every use, only while the phone is unlocked, StrongBox when the phone has it
   and accepts the parameters, else the TEE) wraps the container's root key; the
@@ -289,7 +301,11 @@ is hidden: allow it.
 - The anti-rollback record is a sealed file that is not bound to a counter: someone who
   can write the app's private storage (root, a compromised OS) can put back an older
   record together with an older container. That attacker is outside what the app
-  defends against.
+  defends against. The record (and the per-replica marks in it) only ever moves
+  forward: every handle of a vault shares one copy in memory, each save merges with what
+  is on disk, and a vault is given to the next session, replication or compaction only
+  after its record is saved. A save that fails while the phone is locked is kept in
+  memory and retried at the next unlock (see "When a vault locks").
 - Debug builds trust user-installed CAs for Android's own networking and the one
   imported CA for the app's TLS; they also contain test hooks. Use them for test vaults
   only. CI checks that release APKs contain none of this, trust only system CAs, permit
@@ -329,6 +345,22 @@ covers the signed APK that is published, not only CI's unsigned one.
 
    Publish the same value outside this repository, next to the release-key fingerprint.
    Until the file holds a real value, `scripts/sign-android-apk.sh` refuses to sign.
+5. **Dry-run the release chain on a pre-release tag** before the first real one. CI
+   runs the signing scripts only against a fake GitHub, so the real attestation check
+   (`gh attestation verify` with `--cert-identity`, `--source-ref`, `--source-digest`)
+   has never run until a tag exists; it fails closed, but a mistake would only show at
+   the first release. On a commit whose `versionName` is, say, `0.1.0-rc.1`:
+   1. push the tag `v0.1.0-rc.1` (signed, as for a release) and wait for the `release`
+      workflow's draft;
+   2. run `scripts/sign-android-apk.sh v0.1.0-rc.1 /media/offline/vault-android.p12`
+      as in "Every release", step 3. It must pass the attestation, package and version
+      checks, sign, and upload `vault-android-0.1.0-rc.1.apk`. (If the keystore does not
+      exist yet, run it with a throwaway copy made like step 3's: everything up to the
+      certificate pin must pass; the pin check then refuses, as it should.)
+   3. optionally run `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the
+      APK on a test phone;
+   4. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
+      stays (the ruleset blocks deletions); it is a pre-release and is never published.
 
 ### Every release
 

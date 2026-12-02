@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. Steps use checkbox (`- [ ]`) syntax.
 
+> **Superseded in parts by the spec's owner decisions** (`docs/superpowers/specs/2026-11-20-android-vault-design.md`, which is binding): JobScheduler instead of WorkManager (2026-11-26), and the unlock key is not invalidated by a new biometric enrollment (no `setInvalidatedByBiometricEnrollment(true)`, 2026-11-21). Where this plan says otherwise, the spec wins.
+
 **Goal:** A sideloaded Android 11+ app that holds per-app vault containers, approves browser sessions with a code comparison plus biometric/device credential, serves them over the relay, and replicates to S3/WebDAV in the background.
 
 **Architecture:** A new Rust crate `vault-ffi` wraps vault-container and vault-server through UniFFI. The Android project in `android/` has three modules: `:core` (pure Kotlin/JVM logic), `:ffi` (generated bindings plus .so loading) and `:app` (Compose UI, Keystore, foreground service, CameraX+ZXing, WorkManager).
