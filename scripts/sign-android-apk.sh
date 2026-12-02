@@ -3,23 +3,33 @@
 # Signs the draft release's Android APK offline and adds it to SHA256SUMS (owner only,
 # on the offline signing machine, BEFORE scripts/sign-release.sh).
 #
-#   scripts/sign-android-apk.sh <tag> <keystore-path> [<key-alias>]
+#   scripts/sign-android-apk.sh [--bundle FILE [--trusted-root FILE]] <tag> <keystore-path> [<key-alias>]
 #
 # 1. Checks keys/android-cert.sha256 holds the signing certificate's SHA-256 (not the
 #    placeholder), the release <tag> is a draft, not yet signed (no SHA256SUMS.sig) and
 #    has no signed APK yet, and the keystore lives outside the repository.
 # 2. Downloads SHA256SUMS and vault-android-<version>-unsigned.apk and checks the APK's
 #    hash against its one SHA256SUMS line (as CI wrote it).
-# 3. Signs it: apksigner sign --ks <keystore> with v2 and v3 enabled, v1 and v4 off
+# 3. Checks where the APK comes from, independently of the draft (whose assets anyone with
+#    write access to the repository could replace): its GitHub artifact attestation must
+#    say release.yml built it from refs/tags/<tag> (gh attestation verify; with --bundle,
+#    from a bundle downloaded beforehand, and with --trusted-root also without fetching
+#    Sigstore's trust root). And what it is: aapt2 dump badging must say package
+#    dev.silas.vault and versionName <version>.
+# 4. Signs it: apksigner sign --ks <keystore> with v2 and v3 enabled, v1 and v4 off
 #    (minSdk 30 needs no v1; no v4 file). apksigner asks for the keystore password. For a
 #    minSdk of 28 or more apksigner writes only the v3 signature: every device that can
 #    install the app verifies v3, so v2 would be dead weight.
-# 4. Verifies it: apksigner verify --print-certs must report v3, one signer, and that
-#    signer's certificate SHA-256 must equal keys/android-cert.sha256.
-# 5. Uploads vault-android-<version>.apk, then SHA256SUMS with its line added, and checks
-#    the draft now serves exactly that SHA256SUMS. sign-release.sh signs it next.
-# The keystore is only ever passed to apksigner by path. Set APKSIGNER to the apksigner
-# of the SDK build tools if it is not on PATH. See docs/android.md ("Releases").
+# 5. Verifies it: apksigner verify --print-certs must report v3, one signer, and that
+#    signer's certificate SHA-256 must equal keys/android-cert.sha256; zipalign -c -P 16
+#    must accept its alignment (16 KB pages for the native libraries).
+# 6. Uploads vault-android-<version>.apk, then SHA256SUMS with its line added, and checks
+#    the draft now serves exactly that SHA256SUMS. sign-release.sh signs it next. Both
+#    SHA256SUMS files are kept in a directory it names until it succeeds, so a failed
+#    upload can be undone.
+# The keystore is only ever passed to apksigner by path. apksigner, aapt2 and zipalign
+# come from the SDK build tools (35 or later, for zipalign -P); set APKSIGNER, AAPT2 and
+# ZIPALIGN if they are not on PATH. See docs/android.md ("Releases").
 set -euo pipefail
 
 REPO=5V715/vault
@@ -30,7 +40,24 @@ die() {
   exit 1
 }
 
-[ $# = 2 ] || [ $# = 3 ] || { sed -n '6p' "$0" | sed 's/^# *//' >&2; exit 2; }
+APP_ID=dev.silas.vault
+usage() { sed -n '6p' "$0" | sed 's/^# *//' >&2; exit 2; }
+bundle=""
+trusted_root=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bundle) [ $# -ge 2 ] || usage; bundle="$2"; shift 2 ;;
+    --trusted-root) [ $# -ge 2 ] || usage; trusted_root="$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+[ -z "$trusted_root" ] || [ -n "$bundle" ] || die "--trusted-root needs --bundle"
+for f in "$bundle" "$trusted_root"; do
+  [ -z "$f" ] || [ -f "$f" ] || die "no such file: $f"
+done
+[ $# = 2 ] || [ $# = 3 ] || usage
 tag="$1"
 ks="$2"
 alias_args=() # empty-safe expansion below: macOS bash 3.2 treats an empty array as unset
@@ -58,8 +85,10 @@ case "$ks_dir/" in
 esac
 
 apksigner="${APKSIGNER:-apksigner}"
-for tool in gh "$apksigner"; do
-  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner: Android SDK build-tools; or set APKSIGNER)"
+aapt2="${AAPT2:-aapt2}"
+zipalign="${ZIPALIGN:-zipalign}"
+for tool in gh "$apksigner" "$aapt2" "$zipalign"; do
+  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner, aapt2, zipalign: Android SDK build-tools; or set APKSIGNER, AAPT2, ZIPALIGN)"
 done
 gh auth status > /dev/null 2>&1 || die "gh is not logged in to GitHub; run: gh auth login"
 
@@ -95,6 +124,26 @@ got="$(sha256_file "$tmp/dl/$unsigned")"
 [ "$got" = "$want" ] || die "$unsigned does not match SHA256SUMS (got $got, listed $want); refusing"
 echo "$unsigned matches SHA256SUMS ($got)"
 
+# Provenance, independent of the draft: the attestation release.yml made for this file.
+att=(gh attestation verify "$tmp/dl/$unsigned" --repo "$REPO"
+  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$tag")
+if [ -n "$bundle" ]; then att+=(--bundle "$bundle"); fi
+if [ -n "$trusted_root" ]; then att+=(--custom-trusted-root "$trusted_root"); fi
+if ! "${att[@]}" > "$tmp/attestation.log" 2>&1; then
+  cat "$tmp/attestation.log" >&2
+  die "$unsigned has no valid attestation from release.yml at refs/tags/$tag (replaced on the draft?); nothing was signed"
+fi
+echo "attestation: built by release.yml from refs/tags/$tag"
+
+# Identity: the permanent application id and this release's version.
+badging="$("$aapt2" dump badging "$tmp/dl/$unsigned" 2> /dev/null | sed -n 1p)" ||
+  die "aapt2 could not read $unsigned; nothing was signed"
+apk_id="$(sed -nE "s/^package: name='([^']*)'.*/\1/p" <<< "$badging")"
+apk_version="$(sed -nE "s/^package: .* versionName='([^']*)'.*/\1/p" <<< "$badging")"
+[ "$apk_id" = "$APP_ID" ] || die "$unsigned is package '${apk_id:-?}', not $APP_ID; nothing was signed"
+[ "$apk_version" = "$version" ] || die "$unsigned has versionName '${apk_version:-?}', not $version; nothing was signed"
+echo "identity: $APP_ID $apk_version"
+
 echo "signing with $ks (apksigner asks for the keystore password)"
 "$apksigner" sign --ks "$ks" ${alias_args[@]+"${alias_args[@]}"} \
   --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
@@ -112,20 +161,34 @@ grep -qx 'Number of signers: 1' "$tmp/verify.txt" ||
 cert="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' "$tmp/verify.txt")"
 [ "$cert" = "$pin" ] ||
   die "the APK's signing certificate SHA-256 is '${cert:-none}', but keys/android-cert.sha256 holds $pin (wrong keystore or alias?); nothing was uploaded"
-echo "signed: v3, certificate SHA-256 $cert (= keys/android-cert.sha256)"
+zipalign_log="$("$zipalign" -c -P 16 4 "$tmp/out/$signed" 2>&1)" || {
+  printf '%s\n' "$zipalign_log" >&2
+  die "the signed APK is not aligned (zipalign -c -P 16 4); nothing was uploaded"
+}
+echo "signed: v3, certificate SHA-256 $cert (= keys/android-cert.sha256), aligned"
 
-# SHA256SUMS with the signed APK's line, sorted by file name like the workflow's.
+# SHA256SUMS with the signed APK's line, sorted by file name like the workflow's. Both
+# files are kept outside $tmp until the end: `gh release upload --clobber` deletes the old
+# asset first, so a failed upload can leave the draft without SHA256SUMS.
+keep="$(mktemp -d "${TMPDIR:-/tmp}/vault-apk-$tag.XXXXXX")"
+mkdir "$keep/original" "$keep/new"
+cp "$sums" "$keep/original/SHA256SUMS"
 printf '%s  %s\n' "$(sha256_file "$tmp/out/$signed")" "$signed" >> "$sums"
-LC_ALL=C sort -k2,2 "$sums" > "$tmp/out/SHA256SUMS"
+LC_ALL=C sort -k2,2 "$sums" > "$keep/new/SHA256SUMS"
+undo="to undo: gh release upload $tag '$keep/original/SHA256SUMS' --clobber --repo $REPO; gh release delete-asset $tag $signed --yes --repo $REPO; then run this again"
 
-gh release upload "$tag" --repo "$REPO" "$tmp/out/$signed" > /dev/null ||
+gh release upload "$tag" --repo "$REPO" "$tmp/out/$signed" > /dev/null || {
+  rm -rf "${keep:?}"
   die "upload of $signed failed; SHA256SUMS is unchanged"
-gh release upload "$tag" --repo "$REPO" --clobber "$tmp/out/SHA256SUMS" > /dev/null ||
-  die "upload of the new SHA256SUMS failed: delete $signed from the draft (gh release delete-asset $tag $signed --repo $REPO) and run this again"
+}
+gh release upload "$tag" --repo "$REPO" --clobber "$keep/new/SHA256SUMS" > /dev/null ||
+  die "upload of the new SHA256SUMS failed; the draft may have no SHA256SUMS now. The original and the new one are kept in $keep; $undo"
 gh release download "$tag" --repo "$REPO" -p SHA256SUMS -D "$tmp/check" > /dev/null ||
-  die "could not re-check SHA256SUMS of $tag"
-cmp -s "$tmp/out/SHA256SUMS" "$tmp/check/SHA256SUMS" ||
-  die "the draft's SHA256SUMS is not the one just uploaded; investigate before signing"
+  die "could not re-check SHA256SUMS of $tag (kept in $keep; $undo)"
+cmp -s "$keep/new/SHA256SUMS" "$tmp/check/SHA256SUMS" ||
+  die "the draft's SHA256SUMS is not the one just uploaded; investigate before signing (kept in $keep; $undo)"
+cp "$keep/new/SHA256SUMS" "$tmp/out/SHA256SUMS"
+rm -rf "${keep:?}"
 echo "uploaded $signed; SHA256SUMS of $tag now:"
 echo
 cat "$tmp/out/SHA256SUMS"

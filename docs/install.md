@@ -76,7 +76,8 @@ nothing installed:
    installed when named with `--version` / `-Version`.
 4. They download `SHA256SUMS` and `SHA256SUMS.sig` from
    `https://github.com/5V715/vault/releases/download/<tag>/` into a fresh temporary
-   directory. Every download is TLS only (TLS 1.2 or later) and fails on any HTTP error;
+   directory. Every download is TLS only (TLS 1.2 or later; exactly 1.2 on Windows
+   PowerShell 5.1) and fails on any HTTP error;
    redirects are followed by hand, at most three, and only to `github.com` and GitHub's
    release-asset hosts (`release-assets.githubusercontent.com`,
    `objects.githubusercontent.com`). A redirect anywhere else, or to plain http, stops
@@ -200,7 +201,9 @@ fetch the script again. Publish the new fingerprint too.
 3. Sign the Android APK offline first:
    `scripts/sign-android-apk.sh v1.2.3 /media/offline/vault-android.p12`. It uploads
    `vault-android-1.2.3.apk` and adds its line to `SHA256SUMS`, so the signature of the
-   next step covers the APK that is published. See [`docs/android.md`](android.md),
+   next step covers the APK that is published. Before signing it checks the unsigned
+   APK's GitHub artifact attestation (made by `release.yml` for the tag) and its
+   application id and version. See [`docs/android.md`](android.md),
    "Releases".
 4. On the signing machine, with the key available:
 
@@ -211,8 +214,9 @@ fetch the script again. Publish the new fingerprint too.
    The script refuses unless the trust root is a real key, `gh` is logged in, the
    release is a draft and has no `SHA256SUMS.sig` yet, and the key file is outside the
    repository (and not a symlink). It downloads `SHA256SUMS` and checks that it lists
-   exactly the five archives and the two APKs of that version, and that the signed APK
-   on the draft matches its line. It prints the file and asks `y/N`, signs
+   exactly the five archives and the two APKs of that version and that the draft holds
+   nothing else, that the signed APK on the draft matches its line, and that it is
+   signed with the pinned certificate (`apksigner`). It prints the file and asks `y/N`, signs
    with `ssh-keygen -Y sign -n vault-release` (which asks for the passphrase), and
    verifies the signature against `keys/allowed_signers`. Then it uploads
    `SHA256SUMS.sig`, checks that the draft's `SHA256SUMS` is still the file it signed,

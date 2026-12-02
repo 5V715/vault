@@ -266,6 +266,26 @@ Describe 'install.ps1' {
         { & $script:Install -Dir (Join-Path $script:Root 'plainhttp\dest') } | Should -Throw '*must be an https URL*'
     }
 
+    It 'install_refuses_redirect_loop' {
+        $f = New-Fake 'loop'
+        Set-Content -LiteralPath (Join-Path $f 'redirect-to') -Value "https://127.0.0.1:$script:Port/loop/5V715/vault/releases/download"
+        $d = Join-Path $script:Root 'loop\dest'
+        { & $script:Install -Dir $d } | Should -Throw '*too many redirects*'
+        @((Get-Log) -split "`n" | Where-Object { $_ -like '*SHA256SUMS' }).Count | Should -BeLessOrEqual 4
+        Get-Listing $d | Should -Be ''
+    }
+
+    It 'install_rejects_sums_changed_under_signature' {
+        $f = New-Fake 'changedsums'
+        $r = Join-Path $f 'releases\v1.3.0'
+        New-Zip (Join-Path $r "vault-1.3.0-$script:Target.zip") '6.6.6'
+        Write-Sums $r
+        $d = Join-Path $script:Root 'changedsums\dest'
+        { & $script:Install -Dir $d } | Should -Throw '*signature check failed*'
+        Get-Log | Should -Not -Match "vault-1\.3\.0-$script:Target"
+        Get-Listing $d | Should -Be ''
+    }
+
     It 'install_reports_rate_limit' {
         $f = New-Fake 'ratelimit'
         Set-Content -LiteralPath (Join-Path $f 'ratelimit') -Value ''
@@ -277,6 +297,12 @@ Describe 'install.ps1' {
         & $script:Install -Version v1.3.0 -Dir $d
         Get-Installed $d | Should -Be "vaultctl 1.3.0 $script:Target"
         Get-Log | Should -Not -Match '/api/'
+
+        # GitHub also answers 429 for secondary limits.
+        $f = New-Fake 'ratelimit429'
+        Set-Content -LiteralPath (Join-Path $f 'ratelimit') -Value '429'
+        { & $script:Install -Dir (Join-Path $script:Root 'ratelimit429\dest') } | Should -Throw '*rate limit*'
+        Get-Log | Should -Not -Match '/releases/download/'
     }
 
     It 'install_pins_version' {
@@ -317,18 +343,32 @@ Describe 'install.ps1' {
     It 'test_override_ignored_without_test_mode' {
         New-Fake 'notest' | Out-Null
         $d = Join-Path $script:Root 'notest\dest'
-        $env:HTTPS_PROXY = 'http://127.0.0.1:9'
-        foreach ($mode in $null, '0', 'yes') {
-            if ($null -eq $mode) { Remove-Item Env:VAULT_INSTALL_TEST } else { $env:VAULT_INSTALL_TEST = $mode }
-            $err = $null
-            try { & $script:Install -Dir $d } catch { $err = $_.Exception.Message }
-            $err | Should -Not -BeNullOrEmpty
-            # The embedded trust root and the real github.com: the placeholder is refused, or
-            # (with a real key) the dead proxy below stops the connection. PowerShell 7
-            # honours HTTPS_PROXY; Windows PowerShell 5.1 uses the system proxy instead.
-            ($err -like '*release key not configured*' -or $err -like '*could not connect to https://api.github.com/*') | Should -BeTrue
-            Get-Log | Should -Be ''
-            Get-Listing $d | Should -Be ''
+        # A dead proxy keeps the run off the network once a real key gets as far as
+        # connecting: .NET Framework (5.1) takes WebRequest.DefaultWebProxy, .NET (7)
+        # HttpClient.DefaultProxy. Restored below.
+        $dead = New-Object System.Net.WebProxy('http://127.0.0.1:9')
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $savedProxy = [System.Net.WebRequest]::DefaultWebProxy
+            [System.Net.WebRequest]::DefaultWebProxy = $dead
+        } else {
+            $savedProxy = [System.Net.Http.HttpClient]::DefaultProxy
+            [System.Net.Http.HttpClient]::DefaultProxy = $dead
+        }
+        try {
+            foreach ($mode in $null, '0', 'yes') {
+                if ($null -eq $mode) { Remove-Item Env:VAULT_INSTALL_TEST } else { $env:VAULT_INSTALL_TEST = $mode }
+                $err = $null
+                try { & $script:Install -Dir $d } catch { $err = $_.Exception.Message }
+                $err | Should -Not -BeNullOrEmpty
+                # The embedded trust root and the real github.com: the placeholder is refused, or
+                # (with a real key) the dead proxy above stops the connection.
+                ($err -like '*release key not configured*' -or $err -like '*could not connect to https://api.github.com/*') | Should -BeTrue
+                Get-Log | Should -Be ''
+                Get-Listing $d | Should -Be ''
+            }
+        } finally {
+            if ($PSVersionTable.PSEdition -eq 'Desktop') { [System.Net.WebRequest]::DefaultWebProxy = $savedProxy }
+            else { [System.Net.Http.HttpClient]::DefaultProxy = $savedProxy }
         }
     }
 

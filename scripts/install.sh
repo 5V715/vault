@@ -161,17 +161,21 @@ fetch() {
     host_allowed "$url" || die "refusing to download from $url (not GitHub or not https); nothing was installed"
     rm -f "$out" "$tmp/http/headers"
     if [ "$downloader" = curl ]; then
-      res="$(curl --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 30 \
+      # --disable (first): no ~/.curlrc, which could turn off TLS checks or follow redirects.
+      res="$(curl --disable --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 30 \
         --user-agent vault-install ${extra[@]+"${extra[@]}"} --dump-header "$tmp/http/headers" --output "$out" \
         --write-out '%{http_code} %{redirect_url}' "$url")" || die "could not connect to ${url%%\?*} (curl failed)"
       status="${res%% *}"
       location="${res#* }"
     else
       local wh=()
-      if [ "${3:-}" = api ]; then wh=(--header='Accept: application/vnd.github+json' --header='X-GitHub-Api-Version: 2022-11-28'); fi
+      # --no-config: no ~/.wgetrc or /etc/wgetrc (check_certificate=off and the like).
+      # Test mode only: the test server's certificate.
+      if [ "${VAULT_INSTALL_TEST:-}" = 1 ] && [ -n "${VAULT_INSTALL_TEST_CA:-}" ]; then wh=(--ca-certificate="$VAULT_INSTALL_TEST_CA"); fi
+      if [ "${3:-}" = api ]; then wh+=(--header='Accept: application/vnd.github+json' --header='X-GitHub-Api-Version: 2022-11-28'); fi
       # wget exits 8 for any HTTP error, including a redirect it did not follow: the status
       # line decides. Exit codes 4 (network) and 5 (TLS) stop the install.
-      wget --quiet --server-response --https-only --secure-protocol=TLSv1_2 --max-redirect=0 --timeout=30 \
+      wget --no-config --quiet --server-response --https-only --secure-protocol=TLSv1_2 --max-redirect=0 --timeout=30 \
         --user-agent=vault-install ${wh[@]+"${wh[@]}"} --output-document="$out" "$url" 2> "$tmp/http/headers" || {
         local rc=$?
         [ "$rc" = 8 ] || die "could not connect to ${url%%\?*} (wget exit $rc)"
@@ -202,36 +206,54 @@ api_get() { # api_get <path> <out>: an unauthenticated GitHub API request
   fi
   return 1
 }
-# One "tag draft prerelease" line per release in a release (list) JSON document, from its
-# "tag_name", "draft" and "prerelease" fields in document order (GitHub writes them in
-# that order). Fields inside strings (a release's name or notes) have escaped quotes and
-# do not match. No awk regex: the caller checks each tag against $STABLE_RE.
-releases_in() {
-  grep -oE '"(tag_name|draft|prerelease)"[[:space:]]*:[[:space:]]*("[^"\\]*"|true|false)' "$1" |
-    sed -E 's/^"([a-z_]+)"[[:space:]]*:[[:space:]]*"?([^"]*)"?$/\1 \2/' |
-    awk '$1 == "tag_name" { if (n++) print tag, draft, pre; tag = $2; draft = "?"; pre = "?" }
-         $1 == "draft" { draft = $2 } $1 == "prerelease" { pre = $2 }
-         END { if (n) print tag, draft, pre }'
+# The stable-looking tags (plain vX.Y.Z) of a release list, in its order (newest first).
+# Only candidates: each is confirmed with stable_release, so the list's field order does
+# not matter.
+tags_in() {
+  { grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"\\]*"' "$1" || true; } |
+    sed -E 's/.*"([^"]*)"$/\1/'
+}
+# field <file> <key>: the first value of <key> (a string, true or false) in one release
+# object. In a single release object tag_name, draft and prerelease occur once (assets and
+# the author have none of them); values inside strings have escaped quotes and do not match.
+field() {
+  { grep -oE "\"$2\"[[:space:]]*:[[:space:]]*(\"[^\"\\\\]*\"|true|false)" "$1" || true; } |
+    sed -n 1p | sed -E 's/^"[a-z_]+"[[:space:]]*:[[:space:]]*"?([^"]*)"?$/\1/'
+}
+# stable_release <file> [tag]: the release object is published, not a pre-release, has a
+# plain vX.Y.Z tag (and that tag, if given). Prints the tag.
+stable_release() {
+  local t
+  t="$(field "$1" tag_name)"
+  [[ "$t" =~ $STABLE_RE ]] && [ "$(field "$1" draft)" = false ] && [ "$(field "$1" prerelease)" = false ] &&
+    { [ -z "${2:-}" ] || [ "$t" = "$2" ]; } && echo "$t"
 }
 
 if [ -z "$version" ]; then
   # The latest stable release: published (no drafts), not marked as a pre-release, and a
   # plain vX.Y.Z tag (an unmarked -rc tag is skipped too). The one GitHub marks latest if it
-  # is one; otherwise the newest such release. Pre-releases install only with --version.
+  # is one; otherwise the newest such release, each candidate from the list confirmed with
+  # its own releases/tags/<tag> object (at most 5). Pre-releases install only with --version.
   if api_get releases/latest "$tmp/http/latest.json"; then
-    while read -r t d p; do
-      if [[ "$t" =~ $STABLE_RE ]] && [ "$d" = false ] && [ "$p" = false ]; then version="$t"; fi
-      break
-    done < <(releases_in "$tmp/http/latest.json")
+    version="$(stable_release "$tmp/http/latest.json" || true)"
   elif [ "$status" != 404 ]; then
     die "could not look up the latest release of $REPO (HTTP $status)"
   fi
   if [ -z "$version" ]; then
-    api_get "releases?per_page=100" "$tmp/http/releases.json" ||
+    api_get "releases?per_page=30" "$tmp/http/releases.json" ||
       die "could not list the releases of $REPO (HTTP $status)"
-    while read -r t d p; do
-      if [[ "$t" =~ $STABLE_RE ]] && [ "$d" = false ] && [ "$p" = false ]; then version="$t"; break; fi
-    done < <(releases_in "$tmp/http/releases.json")
+    tried=0
+    while read -r t; do
+      [[ "$t" =~ $STABLE_RE ]] || continue
+      [ "$tried" -lt 5 ] || break
+      tried=$((tried + 1))
+      if api_get "releases/tags/$t" "$tmp/http/tag.json"; then
+        version="$(stable_release "$tmp/http/tag.json" "$t" || true)"
+        [ -z "$version" ] || break
+      elif [ "$status" != 404 ]; then
+        die "could not look up release $t of $REPO (HTTP $status)"
+      fi
+    done < <(tags_in "$tmp/http/releases.json")
   fi
   [ -n "$version" ] || die "no published stable release of $REPO found (pre-releases install only with --version)"
 fi

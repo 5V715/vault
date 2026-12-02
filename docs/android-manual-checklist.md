@@ -100,6 +100,10 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
       Vault → Force stop on a release build). Expected: the browser loses the session,
       the notification disappears, the service is not restarted; opening the app shows
       every vault locked; pairing again needs a new approval.
+- [ ] **Notification follows quickly changing sessions** (updates are throttled to one
+      per 300 ms, Android drops more than about 5 per second): start and stop sessions in
+      quick succession (two browsers, Stop, re-pair). Within about 1 s the notification shows
+      the final state, and after the last Stop no notification remains.
 - [ ] **Mailbox taken**: if possible (two scanners on one code), the warning is shown and
       approval is blocked.
 - [ ] No screenshot or screen recording shows app content; the recent-apps thumbnail is

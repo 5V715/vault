@@ -12,11 +12,14 @@ Serves every fake release tree ROOT/<name>/gh (the layout of scripts/test/fake-g
     <name>/gh/releases/<tag>/.prerelease  marked as a pre-release
     <name>/gh/latest                tag GitHub marks latest (only if published and not a pre-release)
     <name>/gh/order                 optional: tags newest first (default: name, descending)
-    <name>/gh/ratelimit             present: every API request answers 403, rate limit exceeded
+    <name>/gh/ratelimit             present: every API request answers 403 (or the status the file
+                                    holds, e.g. 429), rate limit exceeded
+    <name>/gh/swap-order            present: release objects list draft and prerelease before tag_name
     <name>/gh/redirect-to           optional: downloads redirect to this URL prefix instead
 URLs (base https://localhost:PORT/<name>):
     /<name>/api/repos/5V715/vault/releases/latest
-    /<name>/api/repos/5V715/vault/releases?per_page=100
+    /<name>/api/repos/5V715/vault/releases?per_page=30
+    /<name>/api/repos/5V715/vault/releases/tags/<tag>
     /<name>/5V715/vault/releases/download/<tag>/<file>  -> 302 to the "CDN" below, on 127.0.0.1
     /<name>/cdn/<tag>/<file>
 Every request is appended to ROOT/<name>/requests.log as "GET <path>".
@@ -30,7 +33,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 REPO = "5V715/vault"
 ROOT = Path(sys.argv[1])
@@ -52,6 +55,9 @@ def release_json(gh, tag, port):
                "uploader": {"login": "octo", "type": "User"},
                "browser_download_url": f"https://localhost:{port}/x/{REPO}/releases/download/{tag}/{p.name}"}
               for p in sorted(d.iterdir()) if not p.name.startswith(".")]
+    if (gh / "swap-order").exists():
+        return {"draft": (d / ".draft").exists(), "prerelease": (d / ".prerelease").exists(),
+                "tag_name": tag, "assets": assets}
     return {
         "url": "https://api.example/x", "id": 1,
         "author": {"login": "octo", "type": "User", "site_admin": False},
@@ -95,7 +101,8 @@ class Handler(BaseHTTPRequestHandler):
         published = [t for t in tags if not (gh / "releases" / t / ".draft").exists()]
         if rest[:4] == ["api", "repos", "5V715", "vault"]:
             if (gh / "ratelimit").exists():
-                return self.send(403, b'{"message":"API rate limit exceeded for 127.0.0.1."}',
+                code = (gh / "ratelimit").read_text().strip() or "403"
+                return self.send(int(code), b'{"message":"API rate limit exceeded for 127.0.0.1."}',
                                  [("Content-Type", "application/json"), ("x-ratelimit-limit", "60"),
                                   ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1999999999")])
             if rest[4:] == ["releases", "latest"]:
@@ -104,8 +111,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, json.dumps(release_json(gh, latest, port), indent=2).encode(),
                                      [("Content-Type", "application/json")])
                 return self.send(404, b'{"message":"Not Found"}', [("Content-Type", "application/json")])
+            if rest[4:6] == ["releases", "tags"] and len(rest) == 7:
+                if rest[6] in published:
+                    return self.send(200, json.dumps(release_json(gh, rest[6], port)).encode(),
+                                     [("Content-Type", "application/json")])
+                return self.send(404, b'{"message":"Not Found"}', [("Content-Type", "application/json")])
             if rest[4:] == ["releases"]:
-                body = json.dumps([release_json(gh, t, port) for t in published[:100]]).encode()
+                per = min(int(parse_qs(url.query).get("per_page", ["30"])[0]), 100)
+                body = json.dumps([release_json(gh, t, port) for t in published[:per]]).encode()
                 return self.send(200, body, [("Content-Type", "application/json")])
             return self.send(404, b'{"message":"Not Found"}')
         if rest[:4] == ["5V715", "vault", "releases", "download"] and len(rest) == 6:

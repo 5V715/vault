@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: MIT
 # Tests for scripts/sign-android-apk.sh against the fake gh (scripts/test/fake-gh), and
 # the whole owner procedure (sign-android-apk.sh, then sign-release.sh) on one draft.
-# No network, no real key. apksigner is the fake (scripts/test/fake-apksigner) unless
-# VAULT_TEST_APKSIGNER (a real apksigner) and VAULT_TEST_APK (a real unsigned APK) are
-# set: then a throwaway keystore is made with keytool and the real tool signs (CI does
-# this in android-release-apk.yml with the APK it just built).
+# No network, no real key. The attestation check runs against the fake gh's attestations.
+# apksigner, aapt2 and zipalign are fakes (scripts/test/fake-apksigner,
+# scripts/test/fake-android-tools) unless VAULT_TEST_APKSIGNER, VAULT_TEST_AAPT2 and
+# VAULT_TEST_ZIPALIGN (the real SDK tools) and VAULT_TEST_APK (a real unsigned APK) are
+# set: then a throwaway keystore is made with keytool, the version comes from the APK and
+# the real tools read, sign and check it (CI does this in android-release-apk.yml with the
+# APK it just built).
 # Usage: scripts/test/sign_android_apk_test.sh [test-name...]
 set -uo pipefail
 scripts="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,7 +16,12 @@ shim="$scripts/test/fake-gh"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vault-apk-test.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fails=0
-version=1.3.0
+if [ -n "${VAULT_TEST_APKSIGNER:-}" ]; then
+  version="$("$VAULT_TEST_AAPT2" dump badging "$VAULT_TEST_APK" | sed -nE "s/^package: .* versionName='([^']*)'.*/\1/p")"
+  [ -n "$version" ] || { echo "no versionName in $VAULT_TEST_APK"; exit 1; }
+else
+  version=1.3.0
+fi
 tag="v$version"
 archives="vault-$version-aarch64-apple-darwin.tar.gz vault-$version-aarch64-unknown-linux-musl.tar.gz
 vault-$version-x86_64-apple-darwin.tar.gz vault-$version-x86_64-pc-windows-msvc.zip vault-$version-x86_64-unknown-linux-musl.tar.gz"
@@ -33,6 +41,8 @@ line="release@vault namespaces=\"vault-release\" $(awk '{print $1 " " $2}' "$tmp
 if [ -n "${VAULT_TEST_APKSIGNER:-}" ]; then
   real=1
   apksigner="$VAULT_TEST_APKSIGNER"
+  aapt2="$VAULT_TEST_AAPT2"
+  zipalign="$VAULT_TEST_ZIPALIGN"
   keystore() {
     keytool -genkeypair -keystore "$1" -storetype PKCS12 -storepass "$pass" -alias vault \
       -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=vault test' > /dev/null 2>&1 || return 1
@@ -42,6 +52,8 @@ if [ -n "${VAULT_TEST_APKSIGNER:-}" ]; then
 else
   real=0
   apksigner="$scripts/test/fake-apksigner/apksigner"
+  aapt2="$scripts/test/fake-android-tools/aapt2"
+  zipalign="$scripts/test/fake-android-tools/zipalign"
   keystore() { head -c 64 /dev/urandom > "$1"; sha256_file "$1"; }
 fi
 sha256_stdin() {
@@ -68,10 +80,26 @@ fake() {
   d="$f/releases/$tag"
   mkdir -p "$d"
   for a in $archives; do echo "archive $a" > "$d/$a"; done
-  if [ "$real" = 1 ]; then cp "$VAULT_TEST_APK" "$d/$unsigned"; else echo "unsigned apk" > "$d/$unsigned"; fi
+  if [ "$real" = 1 ]; then cp "$VAULT_TEST_APK" "$d/$unsigned"; else fake_apk dev.silas.vault "$version" > "$d/$unsigned"; fi
   (cd "$d" && for a in $archives $unsigned; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
   touch "$d/.draft"
+  attest "$f" "$d/$unsigned"
   echo "$f"
+}
+# fake_apk <id> <versionName>: an unsigned APK as the fake aapt2 reads it.
+fake_apk() { printf 'FAKE-APK package=%s versionName=%s versionCode=4\nunsigned apk\n' "$1" "$2"; }
+# attest <fake> <file> [ref]: the attestation release.yml makes (fake gh's store).
+attest() {
+  mkdir -p "$1/attestations"
+  echo "5V715/vault/.github/workflows/release.yml ${3:-refs/tags/$tag}" >> "$1/attestations/$(sha256_file "$2")"
+}
+# replace_unsigned <fake> <content-file>: swaps the draft's unsigned APK and its line.
+replace_unsigned() {
+  local d="$1/releases/$tag"
+  cp "$2" "$d/$unsigned"
+  grep -v "  $unsigned\$" "$d/SHA256SUMS" > "$d/s"
+  printf '%s  %s\n' "$(sha256_file "$d/$unsigned")" "$unsigned" >> "$d/s"
+  mv "$d/s" "$d/SHA256SUMS"
 }
 
 # run <name> <repo> <fake> <script> <stdin> [args...]: sets $out, $rc, $log.
@@ -82,7 +110,8 @@ run() {
   : > "$log"
   rc=0
   out="$(printf '%s\n' "$input" | env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
-    APKSIGNER="$apksigner" ${schemes:+VAULT_FAKE_APKSIGNER_SCHEMES="$schemes"} \
+    APKSIGNER="$apksigner" AAPT2="$aapt2" ZIPALIGN="$zipalign" ${schemes:+VAULT_FAKE_APKSIGNER_SCHEMES="$schemes"} \
+    ${fail_upload:+VAULT_FAKE_GH_FAIL_UPLOAD="$fail_upload"} \
     "$BASH" "$r/scripts/$script" "$@" 2>&1)" || rc=$?
 }
 sign_apk() { local n="$1" r="$2" f="$3"; shift 3; run "$n" "$r" "$f" sign-android-apk.sh "$pass" "$@"; }
@@ -140,6 +169,124 @@ apk_happy_path_then_sign_release() {
   check "the signature covers the published SHA256SUMS" ssh-keygen -Y verify -f "$r/keys/allowed_signers" \
     -I release@vault -n vault-release -s "$f/releases/$tag/SHA256SUMS.sig" -q < "$f/releases/$tag/SHA256SUMS"
   check "which lists the signed APK" grep -qE "  $signed\$" "$f/releases/$tag/SHA256SUMS"
+}
+
+# Signs the draft's unsigned APK with another keystore, as an attacker with their own key
+# would, into <out>.
+sign_other() {
+  printf '%s\n' "$pass" | "$apksigner" sign --ks "$tmp/offline/other.p12" \
+    --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+    --out "$2" "$1" > /dev/null 2>&1
+}
+
+apk_swap_between_the_scripts_is_refused() {
+  local r f d
+  r="$(repo swap)"; f="$(fake swap)"
+  d="$f/releases/$tag"
+  sign_apk swap "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "sign-android-apk.sh: exits 0" succeeded
+  # Before sign-release.sh: the signed APK is swapped for one signed with another
+  # certificate, and its SHA256SUMS line rewritten to match.
+  sign_other "$d/$unsigned" "$tmp/swap/foreign.apk" || { check "test setup: signing with the other keystore" false; return; }
+  cp "$tmp/swap/foreign.apk" "$d/$signed"
+  grep -v "  $signed\$" "$d/SHA256SUMS" > "$d/s"
+  printf '%s  %s\n' "$(sha256_file "$d/$signed")" "$signed" >> "$d/s"
+  LC_ALL=C sort -k2,2 "$d/s" > "$d/SHA256SUMS"; rm "$d/s"
+  run swap "$r" "$f" sign-release.sh y "$tag" "$tmp/offline/release"
+  check "sign-release.sh refuses the swapped APK" failed
+  check "and names the foreign certificate" says "$other_pin"
+  check "nothing signed or published" test ! -e "$d/SHA256SUMS.sig" -a -e "$d/.draft"
+}
+
+apk_refuses_unattested_apk() {
+  local r f
+  # The draft's unsigned APK and its line are replaced: the hash check passes, the
+  # attestation (made by release.yml for CI's file) does not.
+  r="$(repo unattested)"; f="$(fake unattested)"
+  if [ "$real" = 1 ]; then
+    { cat "$VAULT_TEST_APK"; printf 'tampered'; } > "$tmp/unattested/evil.apk"
+  else
+    { fake_apk dev.silas.vault "$version"; echo evil; } > "$tmp/unattested/evil.apk"
+  fi
+  replace_unsigned "$f" "$tmp/unattested/evil.apk"
+  : > "$tmp/unattested/apksigner.log"
+  VAULT_FAKE_APKSIGNER_LOG="$tmp/unattested/apksigner.log" sign_apk unattested "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "fails" failed
+  check "says the attestation does not match" says "no valid attestation"
+  check "never signs" test ! -s "$tmp/unattested/apksigner.log" -o "$real" = 1
+  check "uploads nothing" no_upload
+  # Attested, but from another ref (a branch, not the tag): refused too.
+  r="$(repo wrongref)"; f="$(fake wrongref)"
+  rm -r "$f/attestations"
+  attest "$f" "$f/releases/$tag/$unsigned" refs/heads/main
+  sign_apk wrongref "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "attested from refs/heads/main: fails" failed
+  check "attested from refs/heads/main: uploads nothing" no_upload
+}
+
+apk_verifies_a_downloaded_bundle() {
+  local r f d dg
+  r="$(repo bundle)"; f="$(fake bundle)"
+  d="$f/releases/$tag"
+  rm -r "$f/attestations" # only the bundle can vouch for it now
+  dg="$(sha256_file "$d/$unsigned")"
+  echo "fake-bundle $dg 5V715/vault/.github/workflows/release.yml refs/tags/$tag" > "$tmp/bundle/good.jsonl"
+  echo "fake-bundle $dg 5V715/vault/.github/workflows/ci.yml refs/tags/$tag" > "$tmp/bundle/other.jsonl"
+  echo "trusted root" > "$tmp/bundle/root.jsonl"
+  sign_apk bundle "$r" "$f" --bundle "$tmp/bundle/other.jsonl" "$tag" "$tmp/offline/android.p12"
+  check "bundle from another workflow: fails" failed
+  check "bundle from another workflow: uploads nothing" no_upload
+  sign_apk bundle "$r" "$f" --trusted-root "$tmp/bundle/root.jsonl" "$tag" "$tmp/offline/android.p12"
+  check "--trusted-root without --bundle: refused" says "needs --bundle"
+  sign_apk bundle "$r" "$f" --bundle "$tmp/bundle/good.jsonl" --trusted-root "$tmp/bundle/root.jsonl" "$tag" "$tmp/offline/android.p12"
+  check "bundle from release.yml at the tag: signs" succeeded
+  check "bundle from release.yml at the tag: passed to gh" grep -qF -- $'--bundle\t'"$tmp/bundle/good.jsonl" "$log"
+  check "bundle from release.yml at the tag: trusted root passed to gh" grep -qF -- $'--custom-trusted-root\t'"$tmp/bundle/root.jsonl" "$log"
+  check "bundle from release.yml at the tag: SHA256SUMS lists the signed APK" sums_match_assets "$f"
+}
+
+apk_checks_identity_and_alignment() {
+  [ "$real" = 0 ] || return 0
+  local r f n
+  for n in pkg ver; do
+    r="$(repo "id$n")"; f="$(fake "id$n")"
+    if [ "$n" = pkg ]; then fake_apk dev.vault.android "$version" > "$tmp/id$n/x.apk"; else fake_apk dev.silas.vault 9.9.9 > "$tmp/id$n/x.apk"; fi
+    replace_unsigned "$f" "$tmp/id$n/x.apk"
+    attest "$f" "$f/releases/$tag/$unsigned" # attested, but not this app or not this version
+    sign_apk "id$n" "$r" "$f" "$tag" "$tmp/offline/android.p12"
+    check "wrong $n: fails" failed
+    check "wrong $n: says so" says "$([ "$n" = pkg ] && echo "not dev.silas.vault" || echo "not $version")"
+    check "wrong $n: uploads nothing" no_upload
+  done
+  r="$(repo misaligned)"; f="$(fake misaligned)"
+  { fake_apk dev.silas.vault "$version"; echo MISALIGNED; } > "$tmp/misaligned/x.apk"
+  replace_unsigned "$f" "$tmp/misaligned/x.apk"
+  attest "$f" "$f/releases/$tag/$unsigned"
+  sign_apk misaligned "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "misaligned: fails" failed
+  check "misaligned: says so" says "not aligned"
+  check "misaligned: uploads nothing" no_upload
+}
+
+apk_failed_sums_upload_can_be_undone() {
+  local r f d keep
+  r="$(repo clobber)"; f="$(fake clobber)"
+  d="$f/releases/$tag"
+  cp "$d/SHA256SUMS" "$tmp/clobber/original"
+  fail_upload=SHA256SUMS sign_apk clobber "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "fails" failed
+  check "the draft lost SHA256SUMS (as gh --clobber can leave it)" test ! -e "$d/SHA256SUMS"
+  keep="$(sed -nE "s/.*kept in ([^;]*);.*/\1/p" <<< "$out" | sed -n 1p)"
+  check "names where the files are kept" test -s "$keep/original/SHA256SUMS" -a -s "$keep/new/SHA256SUMS"
+  check "kept the original SHA256SUMS" cmp -s "$keep/original/SHA256SUMS" "$tmp/clobber/original"
+  check "says how to undo it" says "gh release delete-asset $tag $signed --yes"
+  # The undo it prints, then a fresh run.
+  env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" gh release upload "$tag" "$keep/original/SHA256SUMS" --clobber --repo 5V715/vault
+  env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" gh release delete-asset "$tag" "$signed" --yes --repo 5V715/vault
+  rm -rf "${keep:?}"
+  sign_apk clobber "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "after the undo, a new run succeeds" succeeded
+  check "and SHA256SUMS matches the assets" sums_match_assets "$f"
 }
 
 apk_key_alias_is_passed() {
@@ -243,7 +390,8 @@ apk_validates_arguments() {
   check "no keystore: talks to nothing" test ! -s "$log"
 }
 
-all="apk_happy_path_then_sign_release apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
+all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
+apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
 apk_refuses_keystore_inside_repo apk_validates_arguments"
 # shellcheck disable=SC2086 # word list

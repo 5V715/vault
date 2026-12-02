@@ -121,8 +121,35 @@ jobs:
     with:
       version: ${{ needs.check-key.outputs.version }}
 
+  # A GitHub artifact attestation for the unsigned APK: the owner's offline signing step
+  # (scripts/sign-android-apk.sh) verifies it before signing, so a file swapped on the draft
+  # is never signed with the app's key. Only this job can mint attestations.
+  attest-android-apk:
+    needs: [check-key, android-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-release-apk
+          path: dist
+      - name: exactly the unsigned APK
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-key.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ "$(ls dist)" = "vault-android-${VERSION}-unsigned.apk" ] || { ls -l dist; exit 1; }
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/vault-android-${{ needs.check-key.outputs.version }}-unsigned.apk
+
   publish-draft:
-    needs: [check-key, build, android-apk]
+    needs: [check-key, build, android-apk, attest-android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write

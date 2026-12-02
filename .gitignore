@@ -2,3 +2,6 @@
 /target
 *.key
 .showcase/
+*.p12
+*.jks
+*.keystore

@@ -37,6 +37,10 @@ expect_fail assert_release_permissions manifest-missing-permission.txt 'missing:
 expect_fail assert_release_permissions manifest-extra-declared.txt '[(]declares[)].*not allowed: dev.silas.vault.EVIL'
 expect_fail assert_release_permissions nsc-debug-good.txt 'no package attribute'
 
+expect_pass assert_application_id manifest-good.txt
+expect_fail assert_application_id manifest-wrong-id.txt "application id is 'dev.vault.android', not dev.silas.vault"
+expect_fail assert_application_id nsc-debug-good.txt 'no package attribute'
+
 expect_pass assert_not_debuggable manifest-good.txt
 expect_fail assert_not_debuggable manifest-debuggable.txt 'debuggable'
 

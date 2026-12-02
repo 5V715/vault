@@ -39,11 +39,18 @@ ssh-keygen -q -t ed25519 -N '' -C 'release@vault' -f "$tmp/foreign"
 test_signers="release@vault namespaces=\"vault-release\" $(awk '{print $1 " " $2}' "$tmp/key.pub")"
 
 # The HTTPS stand-in for github.com: a throwaway self-signed certificate for localhost
-# and 127.0.0.1, trusted by curl (CURL_CA_BUNDLE) and wget (WGETRC) in each run below.
+# and 127.0.0.1, trusted by curl (CURL_CA_BUNDLE) and wget (VAULT_INSTALL_TEST_CA, test
+# mode only) in each run below.
 mkdir -p "$tmp/tls" "$tmp/bin"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$scripts/test/fake-github/cert.cnf" \
   -keyout "$tmp/tls/key.pem" -out "$tmp/tls/cert.pem" > /dev/null 2>&1 || { echo "openssl could not make the test certificate"; exit 1; }
-printf 'ca_certificate = %s\n' "$tmp/tls/cert.pem" > "$tmp/tls/wgetrc"
+# Another self-signed certificate, which the test server does not use.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$scripts/test/fake-github/cert.cnf" \
+  -keyout "$tmp/tls/other.key" -out "$tmp/tls/other.pem" > /dev/null 2>&1 || { echo "openssl could not make the second test certificate"; exit 1; }
+# A hostile user config that install.sh must ignore (curl --disable, wget --no-config).
+mkdir -p "$tmp/hostile"
+printf 'insecure\nlocation\nproto-redir =all\n' > "$tmp/hostile/.curlrc"
+printf 'check_certificate = off\nmax_redirect = 20\n' > "$tmp/hostile/.wgetrc"
 python3 -I "$scripts/test/fake-github/server.py" "$tmp" "$tmp/tls/cert.pem" "$tmp/tls/key.pem" "$tmp/tls/port" 2> "$tmp/server.log" &
 server_pid=$!
 for _ in $(seq 100); do [ -s "$tmp/tls/port" ] && break; sleep 0.1; done
@@ -116,12 +123,13 @@ run() {
   scratch="$tmp/$name/scratch"
   log="$(dirname "$f")/requests.log"
   mkdir -p "$home" "$scratch"
+  cp "$tmp/hostile/.curlrc" "$tmp/hostile/.wgetrc" "$home/"
   : > "$log"
   if [ "${use_test_mode:-1}" = 1 ]; then mode=(VAULT_INSTALL_TEST=1); fi
   rc=0
   out="$(env -u VAULT_INSTALL_TEST -u VAULT_INSTALL_TEST_ALLOWED_SIGNERS -u VAULT_INSTALL_TEST_BASE_URL \
     PATH="${path_prefix:+$path_prefix:}$tmp/bin:$PATH" HOME="$home" TMPDIR="$scratch" \
-    CURL_CA_BUNDLE="$tmp/tls/cert.pem" WGETRC="$tmp/tls/wgetrc" \
+    CURL_CA_BUNDLE="$tmp/tls/cert.pem" VAULT_INSTALL_TEST_CA="$tmp/tls/cert.pem" \
     VAULT_INSTALL_TEST_BASE_URL="${base_override-https://localhost:$port/$(basename "$(dirname "$f")")}" \
     VAULT_INSTALL_TEST_ALLOWED_SIGNERS="${signers_override-$test_signers}" \
     ${mode[@]+"${mode[@]}"} $extra \
@@ -283,6 +291,16 @@ install_refuses_foreign_redirect() {
     check "redirect to $u: fetched nothing from the redirect target" bash -c "! grep -q '/cdn/' '$log'"
     check "redirect to $u: installs nothing" absent_or_empty "$tmp/redirect/dest"
   done
+  # A redirect loop on an allowed host ends after 3 hops.
+  f="$tmp/loop/gh"
+  release "$f" v1.3.0
+  echo v1.3.0 > "$f/latest"
+  echo "https://127.0.0.1:$port/loop/5V715/vault/releases/download" > "$f/redirect-to"
+  run loop "$f" --dir "$tmp/loop/dest"
+  check "redirect loop: fails" failed
+  check "redirect loop: says too many redirects" says "too many redirects"
+  check "redirect loop: at most 4 requests for SHA256SUMS" test "$(grep -c 'SHA256SUMS$' "$log")" -le 4
+  check "redirect loop: installs nothing" absent_or_empty "$tmp/loop/dest"
   # The test-mode base URL itself must be https.
   f="$(fake plainhttp)"
   base_override="http://localhost:$port/plainhttp" run plainhttp "$f" --dir "$tmp/plainhttp/dest"
@@ -303,6 +321,63 @@ install_reports_rate_limit() {
   run ratelimit "$f" --version v1.3.0 --dir "$d"
   check "--version needs no API request: installs" installed_version "$d" 1.3.0
   check "--version needs no API request: none made" no_api
+  # GitHub also answers 429 for secondary limits.
+  f="$(fake ratelimit429)"
+  echo 429 > "$f/ratelimit"
+  run ratelimit429 "$f" --dir "$tmp/ratelimit429/dest"
+  check "429 without API quota: says the rate limit is used up" says "rate limit"
+  check "429 without API quota: downloads nothing" no_download
+}
+
+install_rejects_sums_changed_under_signature() {
+  local f r
+  f="$(fake changedsums)"
+  r="$f/releases/v1.3.0"
+  # The archive and its line change, the original (valid) signature stays.
+  make_archive "$r/vault-1.3.0-$host.tar.gz" 6.6.6 "$host"
+  sums "$r"
+  run changedsums "$f" --dir "$tmp/changedsums/dest"
+  check "fails" failed
+  check "says the signature check failed" says "signature check failed"
+  check "never downloads the archive" bash -c "! grep -q 'vault-1.3.0-$host' '$log'"
+  check "installs nothing" absent_or_empty "$tmp/changedsums/dest"
+}
+
+latest_ignores_field_order() {
+  local f d
+  # If GitHub listed draft/prerelease before tag_name, a parser relying on the order would
+  # give v1.3.0 (a pre-release) the flags of v1.2.3. Each candidate is confirmed with its
+  # own releases/tags/<tag> object instead.
+  f="$(fake order)"
+  touch "$f/releases/v1.3.0/.prerelease" "$f/swap-order"
+  d="$tmp/order/dest"
+  run order "$f" --dir "$d"
+  check "installs the newest stable release, not the pre-release" installed_version "$d" 1.2.3
+  check "confirmed the pre-release candidate first" logged '^GET /order/api/repos/5V715/vault/releases/tags/v1.3.0$'
+  check "lists at most 30 releases" logged '^GET /order/api/repos/5V715/vault/releases?per_page=30$'
+}
+
+install_ignores_hostile_user_config() {
+  local f
+  # Every run has a ~/.curlrc (insecure, follow redirects, any protocol) and a ~/.wgetrc
+  # (no certificate check): a redirect off GitHub is still refused.
+  for dl in curl wget; do
+    command -v "$dl" > /dev/null 2>&1 || continue
+    f="$tmp/hostile-$dl/gh"
+    release "$f" v1.3.0
+    echo v1.3.0 > "$f/latest"
+    echo https://evil.example/x > "$f/redirect-to"
+    extra="VAULT_INSTALL_TEST_DOWNLOADER=$dl" run "hostile-$dl" "$f" --dir "$tmp/hostile-$dl/dest"
+    check "$dl with a hostile user config: foreign redirect refused" says "refusing to download from"
+    check "$dl with a hostile user config: installs nothing" absent_or_empty "$tmp/hostile-$dl/dest"
+    # And the user config's "insecure" / "check_certificate = off" do not apply: with the
+    # test server's certificate not trusted, nothing connects.
+    rm "$f/redirect-to"
+    extra="VAULT_INSTALL_TEST_DOWNLOADER=$dl CURL_CA_BUNDLE=$tmp/tls/other.pem VAULT_INSTALL_TEST_CA=$tmp/tls/other.pem" \
+      run "hostile-$dl" "$f" --dir "$tmp/hostile-$dl/dest"
+    check "$dl with a hostile user config: an untrusted certificate is refused" says "could not connect"
+    check "$dl with a hostile user config: untrusted, installs nothing" absent_or_empty "$tmp/hostile-$dl/dest"
+  done
 }
 
 install_with_wget() {
@@ -323,9 +398,12 @@ install_with_wget() {
   rm "$f/releases/v1.3.0/SHA256SUMS.sig"
   extra="VAULT_INSTALL_TEST_DOWNLOADER=wget" run wget "$f" --dir "$tmp/wget/unsigned"
   check "wget: unsigned release refused" says "not signed"
-  echo https://evil.example/x > "$f/redirect-to"
-  extra="VAULT_INSTALL_TEST_DOWNLOADER=wget" run wget "$f" --version v1.2.3 --dir "$tmp/wget/redirect"
-  check "wget: foreign redirect refused" says "refusing to download from"
+  for u in https://evil.example/x http://127.0.0.1:$port/wget/cdn "https://user@127.0.0.1:$port/wget/cdn"; do
+    echo "$u" > "$f/redirect-to"
+    extra="VAULT_INSTALL_TEST_DOWNLOADER=wget" run wget "$f" --version v1.2.3 --dir "$tmp/wget/redirect"
+    check "wget: redirect to $u refused" says "refusing to download from"
+    check "wget: redirect to $u: nothing fetched from it" bash -c "! grep -q '/cdn/' '$log'"
+  done
 }
 
 install_pins_version() {
@@ -517,7 +595,8 @@ pinned_prerelease_installs() {
 
 all="install_happy_path install_rejects_tampered_archive install_rejects_foreign_signature
 install_rejects_unsigned_release install_refuses_placeholder_key install_refuses_foreign_redirect
-install_reports_rate_limit install_with_wget
+install_reports_rate_limit install_with_wget install_rejects_sums_changed_under_signature
+latest_ignores_field_order install_ignores_hostile_user_config
 install_pins_version install_cleans_up_on_failure test_override_ignored_without_test_mode
 install_detects_target install_partial_failure_rolls_back install_dir_with_spaces_cleanup_is_safe latest_skips_prerelease pinned_prerelease_installs"
 # shellcheck disable=SC2086 # word list

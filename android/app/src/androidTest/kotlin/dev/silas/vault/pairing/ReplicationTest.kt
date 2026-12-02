@@ -334,12 +334,20 @@ class ReplicationTest {
         awaitHandleClosed()
         // The session's end queues an after-session replication, which takes the vault's
         // lock while it runs (delete would rightly say Busy: CI run 46031365491, API 36).
-        // Let it be queued or run, drop it, and wait until no run holds the vault.
+        // Let it run to the end (forced if the system has not started it): its run is
+        // recorded, no after-session job is left and no run holds the vault.
         h.awaitTrue("the after-session job queued or run") {
             pending(JobKind.AfterSession) != null || status().lastRunMs != lastRun0
         }
-        scheduler.cancel(jobId(JobKind.AfterSession))
-        h.awaitTrue("no replication holds the vault") { !h.locks.of(h.dir.id).isLocked }
+        if (pending(JobKind.AfterSession) != null) forceRun(JobKind.AfterSession)
+        h.awaitTrue("the after-session run finished") {
+            status().lastRunMs != lastRun0 && pending(JobKind.AfterSession) == null &&
+                !h.locks.of(h.dir.id).isLocked
+        }
+        // So the delete below is shown to cancel an after-session job too: one that
+        // cannot start during the test (an hour away).
+        h.jobs.scheduleOnce(h.dir.id, JobKind.AfterSession, wifiOnly = false, delaySecs = 3600)
+        assertNotNull(pending(JobKind.AfterSession))
 
         // A mistyped app id: refused before any prompt.
         for (typed in listOf("", "tod", "Todo", " todo")) {

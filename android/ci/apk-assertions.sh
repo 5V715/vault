@@ -174,3 +174,14 @@ assert_release_permissions() {
     fi
   done
 }
+
+# The permanent application id (owner decision 2026-11-27): an APK with another id is
+# another app, which can neither update nor read the installed one's vaults.
+APPLICATION_ID=dev.silas.vault
+assert_application_id() {
+  local dump=$1 label=$2 pkg lines
+  lines="$(manifest_permissions "$dump")"
+  pkg="$(awk '$1 == "package" { print $2; exit }' <<<"$lines")"
+  [ -n "$pkg" ] || fail "$label: no package attribute in the manifest dump (aapt2 output format changed?)"
+  [ "$pkg" = "$APPLICATION_ID" ] || fail "$label: the application id is '$pkg', not $APPLICATION_ID"
+}

@@ -58,7 +58,8 @@ jobs:
         run: android/ci/release-apk.sh "$VERSION" dist
       # The owner's offline procedure (scripts/sign-android-apk.sh, then sign-release.sh)
       # on a fake draft holding this APK, with the SDK's real apksigner and a throwaway
-      # keystore made here: v3, the certificate pin, SHA256SUMS covering the signed
+      # keystore made here: the attestation check (fake gh), aapt2 identity, v3, the
+      # certificate pin, zipalign -P 16, SHA256SUMS covering the signed
       # APK. Nothing is uploaded anywhere (fake gh); the uploaded artifact stays unsigned.
       - name: offline signing procedure with the real apksigner (throwaway keystore)
         shell: bash
@@ -66,8 +67,10 @@ jobs:
           set -euo pipefail
           apk=(dist/vault-android-*-unsigned.apk)
           [ "${#apk[@]}" = 1 ]
-          VAULT_TEST_APKSIGNER="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" VAULT_TEST_APK="$PWD/${apk[0]}" \
-            scripts/test/sign_android_apk_test.sh apk_happy_path_then_sign_release apk_refuses_wrong_keystore apk_refuses_tampered_unsigned_apk
+          bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          VAULT_TEST_APKSIGNER="$bt/apksigner" VAULT_TEST_AAPT2="$bt/aapt2" VAULT_TEST_ZIPALIGN="$bt/zipalign" VAULT_TEST_APK="$PWD/${apk[0]}" \
+            scripts/test/sign_android_apk_test.sh apk_happy_path_then_sign_release apk_refuses_wrong_keystore apk_refuses_tampered_unsigned_apk \
+              apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk apk_verifies_a_downloaded_bundle
           # The artifact is still the unsigned APK the release ships.
           if "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" verify "${apk[0]}" > /dev/null 2>&1; then
             echo "::error::${apk[0]} is signed"; exit 1

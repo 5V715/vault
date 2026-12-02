@@ -189,10 +189,14 @@ if ($env:VAULT_INSTALL_TEST -ceq '1' -and $env:VAULT_INSTALL_TEST_BASE_URL) {
 # HTTPS: System.Net.Http with redirects followed by hand (each hop is checked), the same in
 # Windows PowerShell 5.1 and PowerShell 7.
 Add-Type -AssemblyName System.Net.Http
-if ($PSVersionTable.PSEdition -eq 'Desktop') {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-}
+# TLS 1.2 or later only: Windows PowerShell 5.1 (.NET Framework, ServicePointManager) gets
+# exactly TLS 1.2; PowerShell 7 (.NET) gets TLS 1.2 and 1.3 on the handler.
 $HttpHandler = New-Object System.Net.Http.HttpClientHandler
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+} else {
+    $HttpHandler.SslProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
+}
 $HttpHandler.AllowAutoRedirect = $false
 $Http = New-Object System.Net.Http.HttpClient($HttpHandler)
 $Http.Timeout = [TimeSpan]::FromMinutes(10)
@@ -298,7 +302,7 @@ try {
             if (Test-StableRelease $latest) { $Version = [string]$latest.tag_name }
         }
         if (-not $Version) {
-            $text = Get-Api 'releases?per_page=100' (Join-Path $HttpDir 'releases.json')
+            $text = Get-Api 'releases?per_page=30' (Join-Path $HttpDir 'releases.json')
             if ($null -eq $text) { Fail "could not list the releases of $Repo (HTTP 404)" }
             # Windows PowerShell 5.1 returns a JSON array as one object; foreach over the
             # variable enumerates it in both editions.

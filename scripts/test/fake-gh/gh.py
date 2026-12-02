@@ -10,17 +10,26 @@ Serves releases from a local directory instead of GitHub:
     $VAULT_FAKE_GH_DIR/releases/<tag>/.prerelease   present if marked as a pre-release
     $VAULT_FAKE_GH_DIR/order               optional: tags newest first (default: name, descending)
 
+    $VAULT_FAKE_GH_DIR/attestations/<sha256>   an attestation for a file with that digest:
+                              one line "<signer-workflow> <source-ref>"
+
 Environment:
     VAULT_FAKE_GH_DIR         the directory above (required)
+    VAULT_FAKE_GH_FAIL_UPLOAD a file name: `release upload --clobber` of it deletes the old
+                              asset, then fails (as gh can after its delete step)
     VAULT_FAKE_GH_AUTH_FAIL   "1": `gh auth status` fails as if not logged in
     VAULT_FAKE_GH_LOG         every invocation is appended here (one line, args joined by a tab)
 
 Supported: auth status; release view [tag] --json F --jq EXPR (EXPR: .tagName, .isDraft,
 .assets[].name); release list [--exclude-drafts] [--exclude-pre-releases] [--limit N]
 --json F --jq '.[] | [.tagName, (.isLatest|tostring)] | @tsv'; release download <tag> -p NAME... -D DIR; release upload <tag> [--clobber] FILE...;
-release edit <tag> --draft=false. Every command must name --repo 5V715/vault (or -R).
+release edit <tag> --draft=false; release delete-asset <tag> NAME --yes;
+attestation verify FILE --repo 5V715/vault --signer-workflow W --source-ref R
+[--bundle B [--custom-trusted-root T]] (a bundle file holds "fake-bundle <sha256> W R").
+Every command must name --repo 5V715/vault (or -R).
 """
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -69,6 +78,26 @@ def main():
         if os.environ.get("VAULT_FAKE_GH_AUTH_FAIL") == "1":
             die("You are not logged into any GitHub hosts. To log in, run: gh auth login")
         print("Logged in to github.com account test (fake)")
+        return
+    if argv[:2] == ["attestation", "verify"]:
+        args = argv[2:]
+        repos = take(args, "--repo", "-R")
+        signer = take(args, "--signer-workflow")
+        ref = take(args, "--source-ref")
+        bundle = take(args, "--bundle", "-b")
+        troot = take(args, "--custom-trusted-root")
+        if repos != [REPO] or len(signer) != 1 or len(ref) != 1 or len(args) != 1 or (troot and not bundle):
+            die(f"fake gh: unsupported attestation arguments: {argv}")
+        digest = hashlib.sha256(Path(args[0]).read_bytes()).hexdigest()
+        want = f"{signer[0]} {ref[0]}"
+        if bundle:
+            ok = Path(bundle[0]).read_text().split() == ["fake-bundle", digest] + want.split()
+        else:
+            a = root / "attestations" / digest
+            ok = a.is_file() and want in a.read_text().splitlines()
+        if not ok:
+            die(f"Error: verifying with issuer \"sigstore.dev\": no attestation matched sha256:{digest} ({want})")
+        print("✓ Verification succeeded!")
         return
     if argv[:1] != ["release"] or len(argv) < 2:
         die(f"fake gh: unsupported command: {argv}")
@@ -166,7 +195,17 @@ def main():
         for f in args[1:]:
             if (d / Path(f).name).exists() and not clobber:
                 die(f"asset {Path(f).name} already exists")
+            if clobber and os.environ.get("VAULT_FAKE_GH_FAIL_UPLOAD") == Path(f).name:
+                (d / Path(f).name).unlink(missing_ok=True)
+                die(f"HTTP 502: upload of {Path(f).name} failed (fake)")
             shutil.copyfile(f, d / Path(f).name)
+    elif sub == "delete-asset":
+        if len(args) != 3 or args[2] not in ("--yes", "-y"):
+            die(f"fake gh: unsupported delete-asset arguments: {argv}")
+        a = release_dir(args[0]) / args[1]
+        if not a.is_file():
+            die("asset not found")
+        a.unlink()
     elif sub == "edit":
         if args[1:] != ["--draft=false"]:
             die(f"fake gh: unsupported edit arguments: {argv}")

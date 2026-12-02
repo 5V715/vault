@@ -8,13 +8,17 @@
 #    release <tag> is a draft and not yet signed, and the key lives outside the repository.
 # 2. Downloads SHA256SUMS from the draft, checks it lists exactly the five archives of
 #    <tag> and the unsigned and signed Android APKs (run scripts/sign-android-apk.sh
-#    first), checks the signed APK on the draft matches its line, prints SHA256SUMS and
-#    asks for confirmation.
+#    first), and that the draft holds no other asset. Checks the signed APK on the draft:
+#    it matches its line, and apksigner verify --print-certs reports v3, one signer, and
+#    the certificate keys/android-cert.sha256 pins (someone with write access could have
+#    swapped the APK and its line since sign-android-apk.sh). Prints SHA256SUMS and asks
+#    for confirmation.
 # 3. Signs it: ssh-keygen -Y sign -n vault-release (asks for the key's passphrase).
 # 4. Verifies the signature against keys/allowed_signers, as the install scripts will.
 # 5. Uploads SHA256SUMS.sig and publishes the release (gh release edit --draft=false).
 # The private key is only ever passed to ssh-keygen by path: never printed, never copied.
-# See docs/install.md.
+# Needs gh, ssh-keygen and apksigner (SDK build tools; or set APKSIGNER). See
+# docs/install.md and docs/android.md ("Releases").
 set -euo pipefail
 
 REPO=5V715/vault
@@ -45,8 +49,13 @@ case "$key_dir/" in
   "$root"/*) die "the private key must not be inside the repository ($root); keep it offline" ;;
 esac
 
-for tool in gh ssh-keygen; do
-  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed"
+pin="$(tr -d ' \r\n' < "$root/keys/android-cert.sha256" 2> /dev/null || true)"
+[[ "$pin" =~ ^[0-9a-f]{64}$ ]] ||
+  die "Android signing certificate not set up: keys/android-cert.sha256 must hold the certificate's SHA-256 (see docs/android.md)"
+
+apksigner="${APKSIGNER:-apksigner}"
+for tool in gh ssh-keygen "$apksigner"; do
+  command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not installed (apksigner: Android SDK build-tools; or set APKSIGNER)"
 done
 gh auth status > /dev/null 2>&1 || die "gh is not logged in to GitHub; run: gh auth login"
 
@@ -92,6 +101,9 @@ fi
 for a in $listed; do
   printf '%s\n' "$assets" | grep -qxF "$a" || die "SHA256SUMS lists $a, which is not an asset of $tag"
 done
+# Nothing else would be published unsigned next to them.
+extra="$(printf '%s\n' "$assets" | grep -vxF SHA256SUMS | grep -vxF -f <(printf '%s\n' "$listed") || true)"
+[ -z "$extra" ] || die "release $tag has assets SHA256SUMS does not list: $(printf '%s' "$extra" | tr '\n' ' '); remove them first; refusing"
 
 # The signed APK is the one asset uploaded by hand: it must be the file SHA256SUMS lists.
 sha256_file() {
@@ -102,6 +114,18 @@ gh release download "$tag" --repo "$REPO" -p "$apk" -D "$tmp/apk" > /dev/null ||
 want="$(awk -v f="$apk" '$2 == f {print $1}' "$sums")"
 got="$(sha256_file "$tmp/apk/$apk")"
 [ "$got" = "$want" ] || die "$apk on the draft does not match SHA256SUMS (got $got, listed $want); refusing"
+# And it is signed with the app's certificate (a matching line proves nothing on its own).
+"$apksigner" verify --verbose --print-certs "$tmp/apk/$apk" > "$tmp/apk-verify.txt" 2>&1 || {
+  cat "$tmp/apk-verify.txt" >&2
+  die "$apk does not verify (apksigner); refusing"
+}
+grep -qx 'Verified using v3 scheme (APK Signature Scheme v3): true' "$tmp/apk-verify.txt" ||
+  die "$apk is not signed with the v3 scheme; refusing"
+grep -qx 'Number of signers: 1' "$tmp/apk-verify.txt" || die "$apk does not have exactly one signer; refusing"
+cert="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' "$tmp/apk-verify.txt")"
+[ "$cert" = "$pin" ] ||
+  die "$apk is signed by certificate '${cert:-none}', not keys/android-cert.sha256 ($pin); refusing"
+echo "$apk: v3, signed by the pinned certificate $cert"
 
 echo "SHA256SUMS of $tag (draft):"
 echo

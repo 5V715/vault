@@ -6,7 +6,8 @@
 # debug: user CAs added, cleartext to loopback only), exported=true only on the
 # launcher MainActivity, release not debuggable, data extraction rules excluding
 # every domain, the debug-only code (import CA setting, test hook) absent from
-# release, and the release APK's permissions exactly the allowlist. The
+# release, the release APK's permissions exactly the allowlist and its application id
+# the permanent one. The
 # assertions live in apk-assertions.sh (self-tested by check-apks-selftest.sh).
 # Needs ANDROID_HOME and ANDROID_BUILD_TOOLS.
 set -euo pipefail
@@ -56,6 +57,7 @@ for apk in "$release" "$debug"; do
     echo "== permissions of $apk"
     manifest_permissions /tmp/manifest.txt
     assert_release_permissions /tmp/manifest.txt "$apk"
+    assert_application_id /tmp/manifest.txt "$apk"
   fi
 done
 

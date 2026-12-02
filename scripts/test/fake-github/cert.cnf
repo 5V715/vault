@@ -12,3 +12,6 @@ basicConstraints = critical, CA:TRUE, pathlen:0
 keyUsage = critical, digitalSignature, keyEncipherment, keyCertSign
 extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
+# It is added to LocalMachine\Root on the Windows runner for the run: it may vouch only
+# for the two names the test server uses.
+nameConstraints = critical, permitted;DNS:localhost, permitted;IP:127.0.0.1/255.255.255.255

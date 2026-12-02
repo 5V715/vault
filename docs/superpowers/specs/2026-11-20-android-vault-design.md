@@ -167,7 +167,10 @@ beyond what Compose gives for free.
   docs give the signing-certificate fingerprint check for users (`apksigner verify
   --print-certs`). *(Task 8: `scripts/sign-android-apk.sh` does the signing,
   verification against the pinned certificate `keys/android-cert.sha256`, the upload
-  and the SHA256SUMS line before `sign-release.sh`; with minSdk 30, apksigner writes
+  and the SHA256SUMS line before `sign-release.sh`. Before signing it verifies the
+  unsigned APK's GitHub artifact attestation from `release.yml` at the tag and its
+  application id and versionName; `sign-release.sh` re-checks the signed APK's
+  certificate; with minSdk 30, apksigner writes
   only the v3 signature even with v2 enabled, so v3 is what is required.)*
 
 ## Testing strategy

@@ -331,42 +331,76 @@ covers the signed APK that is published, not only CI's unsigned one.
 2. Tag and push (`git tag v1.2.3 && git push origin v1.2.3`). The `release` workflow builds
    the tools and, through `.github/workflows/android-release-apk.yml`, the APK with all
    three ABIs from a clean state (no Gradle cache, `--no-build-cache`), runs the APK
-   checks, and creates a **draft** holding the archives, `vault-android-1.2.3-unsigned.apk`
-   and `SHA256SUMS` over all of them. (`ci` runs the same APK workflow on every push.)
-3. On the signing machine (needs `gh` and `apksigner` from the SDK build tools; set
-   `APKSIGNER=/path/to/build-tools/<version>/apksigner` if it is not on `PATH`):
+   checks (application id `dev.silas.vault`, versionName = tag), creates a GitHub
+   **artifact attestation** for `vault-android-1.2.3-unsigned.apk` (job
+   `attest-android-apk`, the only job allowed to mint one), and creates a **draft** holding
+   the archives, the unsigned APK and `SHA256SUMS` over all of them. (`ci` runs the same
+   APK workflow on every push.)
+3. On the signing machine. It needs `gh` (logged in) and, from the SDK build tools 35 or
+   later, `apksigner`, `aapt2` and `zipalign` (set `APKSIGNER`, `AAPT2`, `ZIPALIGN` to their
+   paths if they are not on `PATH`). The keystore stays offline; `gh` needs the network
+   to talk to the draft and, by default, to check the attestation:
 
    ```sh
    scripts/sign-android-apk.sh v1.2.3 /media/offline/vault-android.p12 [alias]
    ```
 
+   To check the attestation from files fetched beforehand instead (for example on
+   another machine), download the bundle and Sigstore's trust root first and pass them:
+
+   ```sh
+   gh attestation download vault-android-1.2.3-unsigned.apk -R 5V715/vault   # writes sha256:<digest>.jsonl
+   gh attestation trusted-root > trusted_root.jsonl
+   scripts/sign-android-apk.sh --bundle sha256:<digest>.jsonl --trusted-root trusted_root.jsonl \
+     v1.2.3 /media/offline/vault-android.p12
+   ```
+
    It refuses unless the release is an unsigned draft without a signed APK and
-   `keys/android-cert.sha256` is set. It downloads the unsigned APK and checks it against
-   `SHA256SUMS`, signs it with
+   `keys/android-cert.sha256` is set. Before signing anything it:
+   - checks the unsigned APK against `SHA256SUMS`;
+   - verifies where it comes from, independently of the draft (whose assets anyone with
+     write access could replace together with their `SHA256SUMS` line):
+     `gh attestation verify <apk> -R 5V715/vault --signer-workflow
+     5V715/vault/.github/workflows/release.yml --source-ref refs/tags/v1.2.3`;
+   - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault` and
+     versionName `1.2.3`.
+
+   Then it signs with
    `apksigner sign --ks <keystore> --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false`
    (apksigner asks for the keystore password; with minSdk 30 it writes only the v3
-   signature), then runs `apksigner verify --print-certs` and requires v3, one signer
-   and the pinned certificate. Only then does it upload
-   `vault-android-1.2.3.apk`, replace `SHA256SUMS` with one that also lists it, and check
-   the draft serves that file.
+   signature), runs `apksigner verify --print-certs` and requires v3, one signer and the
+   pinned certificate, and checks the alignment (`zipalign -c -P 16 4`: 16 KB pages for
+   the native libraries). Only then does it upload `vault-android-1.2.3.apk`, replace
+   `SHA256SUMS` with one that also lists it, and check the draft serves that file.
 4. Then sign and publish as for every release ([`docs/install.md`](install.md),
-   "Release procedure"):
+   "Release procedure"). `sign-release.sh` now also needs `apksigner`:
 
    ```sh
    scripts/sign-release.sh v1.2.3 /media/offline/vault-release
    ```
 
-   It now requires `SHA256SUMS` to list exactly the five archives and both APKs, and
-   checks that the signed APK on the draft is the one listed, before it asks you to sign.
+   It requires `SHA256SUMS` to list exactly the five archives and both APKs, and the
+   draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
+   the draft is the one listed **and** that `apksigner verify --print-certs` shows v3,
+   one signer and the pinned certificate (a swap of the APK and its line since step 3 is
+   refused), before it asks you to sign.
 5. Install the published APK on a phone over the previous release (the update path) and
    go through the release part of the [manual checklist](android-manual-checklist.md).
 
-If step 3 stops after uploading the APK but before `SHA256SUMS`, delete the uploaded APK
-from the draft (`gh release delete-asset v1.2.3 vault-android-1.2.3.apk --repo 5V715/vault`)
-and run it again. Both scripts are tested against a fake GitHub
-(`scripts/test/sign_android_apk_test.sh`, `scripts/test/sign_release_test.sh`); CI also
-runs the signing procedure with the real `apksigner` on each built APK, with a throwaway
-keystore.
+If step 3 fails while uploading, it says what is on the draft:
+- the signed APK upload failed: nothing changed, run it again;
+- the `SHA256SUMS` upload failed: `gh release upload --clobber` deletes the old file
+  first, so the draft may have no `SHA256SUMS`. The script keeps the original and the new
+  one in a directory it names and prints the commands to undo:
+  `gh release upload v1.2.3 <kept>/original/SHA256SUMS --clobber --repo 5V715/vault`,
+  then `gh release delete-asset v1.2.3 vault-android-1.2.3.apk --yes --repo 5V715/vault`,
+  then run step 3 again.
+
+Both scripts are tested against a fake GitHub (`scripts/test/sign_android_apk_test.sh`,
+`scripts/test/sign_release_test.sh`); CI also runs the signing procedure with the real
+`apksigner`, `aapt2` and `zipalign` on each built APK, with a throwaway keystore (the
+attestation check there runs against the fake GitHub: real attestations exist only for
+tags).
 
 ## Building
 

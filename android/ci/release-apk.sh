@@ -27,6 +27,8 @@ echo "$badging"
 name="$(sed -nE "s/^package: .* versionName='([^']*)'.*/\\1/p" <<<"$badging")"
 code="$(sed -nE "s/^package: .* versionCode='([0-9]+)'.*/\\1/p" <<<"$badging")"
 [ -n "$name" ] && [ -n "$code" ] || { echo "release-apk.sh: no versionName/versionCode in the APK" >&2; exit 1; }
+id="$(sed -nE "s/^package: name='([^']*)'.*/\\1/p" <<<"$badging")"
+[ "$id" = dev.silas.vault ] || { echo "::error::the APK's application id is '$id', not dev.silas.vault (permanent: owner decision 2026-11-27)" >&2; exit 1; }
 if [ -z "$version" ]; then
   version="$name"
 elif [ "$name" != "$version" ]; then
