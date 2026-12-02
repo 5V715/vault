@@ -401,10 +401,12 @@ class VaultStorageTest {
             override suspend fun confirm(title: String): Boolean = false
         }
         val job = launch(kotlinx.coroutines.Dispatchers.Default) { manager.create(identity, waiting) }
-        // Wait until the create reached the prompt (the container exists).
+        // Wait until the create reached the prompt (the wrap marker is written
+        // right before it; the container comes only after the prompt).
         withTimeout(30_000) {
-            while (File(context.noBackupFilesDir, "vaults").listFiles()?.any { File(it, "crk.wrapped").exists() || File(it, "manifest-key.sealed").exists() } != true) delay(20)
+            while (File(context.noBackupFilesDir, "vaults").listFiles()?.any { File(it, "rewrap.pending").exists() } != true) delay(20)
         }
+        delay(200)
         job.cancelAndJoin()
         assertNull(File(context.noBackupFilesDir, "vaults").list()?.firstOrNull())
         assertEquals(before, aliases().toSet())
