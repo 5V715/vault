@@ -18,13 +18,21 @@ enum class JobKind(val trigger: Trigger) {
  * job carries nothing but the vault's random id (and its kind).
  */
 interface ReplicationJobs {
-    /** The persisted run every [ReplicationPolicy.PERIOD_SECS], on any network or unmetered only. */
+    /**
+     * The persisted run every [ReplicationPolicy.PERIOD_SECS], on any network
+     * or unmetered only. An equal one already scheduled is kept as it is
+     * (replacing it would stop it if it is running); one with the other
+     * network constraint is replaced.
+     */
     fun schedulePeriodic(vaultId: String, wifiOnly: Boolean)
 
     /** One run of [kind] after [delaySecs] once a network is there; replaces a pending one of that kind. */
     fun scheduleOnce(vaultId: String, kind: JobKind, wifiOnly: Boolean, delaySecs: Long)
 
     fun cancelAll(vaultId: String)
+
+    /** Whether a job of [kind] is scheduled (or running) for the vault. */
+    fun isPending(vaultId: String, kind: JobKind): Boolean
 }
 
 /**

@@ -171,8 +171,14 @@ class Replicator(
             // A pairing (or another writer) holds the vault: try again shortly.
             return@withContext waiting(vaultId, Gate.WaitForSessionEnd, ctx.wifiOnly)
         }
+        // Registered before the session check below: a pairing that starts
+        // now either sees this run in inFlight (and cancels it) or was
+        // registered before the check (and this run gives way).
         currentCoroutineContext()[Job]?.let { inFlight[vaultId] = it }
         try {
+            // A pairing scanned while this run waited for the lock: it wins
+            // (it would otherwise wait behind the whole run, [yieldTo]).
+            if (sessionActive(vaultId)) return@withContext waiting(vaultId, Gate.WaitForSessionEnd, ctx.wifiOnly)
             // Read under the lock: another run may just have recorded (and blocked).
             val status = readStatus(dir)
             if (trigger != Trigger.Manual && !status.allowsAutomaticRun) {
@@ -246,7 +252,8 @@ class Replicator(
             null
         } ?: return record(dir, status, ReplicationPolicy.assessError(keyError(), status.failedRuns), wifiOnly)
         val results = try {
-            manager.open(dir).use { handle -> handle.replicate(manifestKey, targets) }
+            // Saved and closed before the vault's lock is released ([run]).
+            manager.withHandle(dir) { handle -> handle.replicate(manifestKey, targets) }
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
@@ -338,7 +345,8 @@ class Replicator(
     /**
      * Every vault with replicas has its periodic run, and one overdue since
      * its last success (phone off, standby limits) gets a run now. Call off
-     * the main thread when the vault list loads.
+     * the main thread when the vault list loads. Never replaces a job that
+     * is already there (replacing one stops it if it is running).
      */
     fun ensureScheduled(dirs: List<VaultDir>) {
         val now = clock()
@@ -347,7 +355,8 @@ class Replicator(
             val wifiOnly = vaultSettings(dir).wifiOnly
             jobs.schedulePeriodic(dir.id, wifiOnly)
             val overdue = readStatus(dir).lastOkMs?.let { now - it > ReplicationPolicy.PERIOD_SECS * 1000 } ?: true
-            if (overdue) jobs.scheduleOnce(dir.id, JobKind.Retry, wifiOnly, 0)
+            val queued = inFlight.containsKey(dir.id) || jobs.isPending(dir.id, JobKind.Retry) || jobs.isPending(dir.id, JobKind.AfterSession)
+            if (overdue && !queued) jobs.scheduleOnce(dir.id, JobKind.Retry, wifiOnly, 0)
         }
     }
 

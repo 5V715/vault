@@ -7,6 +7,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.net.NetworkCapabilities
 import android.os.PersistableBundle
 import dev.silas.vault.VaultApp
 import dev.silas.vault.core.JobKind
@@ -39,8 +40,22 @@ class JobSchedulerJobs(context: Context) : ReplicationJobs {
 
     override fun schedulePeriodic(vaultId: String, wifiOnly: Boolean) {
         val period = ReplicationPolicy.PERIOD_SECS * 1000
+        val existing = scheduler.getPendingJob(ReplicationJobIds.of(vaultId, JobKind.Periodic))
+        // Scheduling the same id again replaces the job and stops it if it is
+        // running (a replication cut off mid-run): keep an equal one.
+        if (existing != null && existing.isPeriodic && existing.intervalMillis == period && existing.isPersisted &&
+            existing.extras.getString(EXTRA_VAULT) == vaultId && existing.unmeteredOnly() == wifiOnly
+        ) {
+            return
+        }
         scheduler.schedule(builder(vaultId, JobKind.Periodic, wifiOnly).setPeriodic(period, period / 4).build())
     }
+
+    override fun isPending(vaultId: String, kind: JobKind): Boolean =
+        scheduler.getPendingJob(ReplicationJobIds.of(vaultId, kind)) != null
+
+    private fun JobInfo.unmeteredOnly(): Boolean =
+        requiredNetwork?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
 
     override fun scheduleOnce(vaultId: String, kind: JobKind, wifiOnly: Boolean, delaySecs: Long) {
         require(kind != JobKind.Periodic) { "the periodic job is scheduled with schedulePeriodic" }

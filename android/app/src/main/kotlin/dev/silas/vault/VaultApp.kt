@@ -2,6 +2,11 @@
 package dev.silas.vault
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import java.util.concurrent.atomic.AtomicBoolean
 import dev.silas.vault.keys.VaultKeys
 import dev.silas.vault.pairing.PairingCoordinator
@@ -13,6 +18,10 @@ import dev.silas.vault.storage.VaultStorage
 import dev.silas.vault.vault.VaultLocks
 import dev.silas.vault.vault.VaultManager
 import dev.silas.vault.core.LockSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Process-wide objects: one VaultFactory (one Rust runtime) for the app. */
 class VaultApp : Application() {
@@ -33,8 +42,35 @@ class VaultApp : Application() {
     val jobs: JobSchedulerJobs by lazy { JobSchedulerJobs(this) }
 
     /** Debug builds may trust one extra CA for the LAN showcase (release: never). */
-    val manager: VaultManager by lazy {
+    private val managerLazy = lazy {
         VaultManager(storage, keys, lockSettings, DebugCa.extraCaPem(this, keys), locks) { jobs.cancelAll(it) }
+    }
+    val manager: VaultManager by managerLazy
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * The phone was unlocked: anti-rollback state that could not be saved
+     * while it was locked (K_bg needs an unlocked device; sessions go on with
+     * the screen off when "lock on screen off" is off) is saved now, also for
+     * vaults whose session has ended meanwhile. Nothing to do before the
+     * vault-ffi factory exists in this process.
+     */
+    private val unlocked = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_USER_PRESENT || !managerLazy.isInitialized()) return
+            appScope.launch { manager.flushPendingStates() }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(unlocked, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(unlocked, filter)
+        }
     }
 
     private val defaultPairing: PairingCoordinator by lazy {

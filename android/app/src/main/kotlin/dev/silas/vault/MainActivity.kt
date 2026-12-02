@@ -97,7 +97,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
         vaults = withContext(Dispatchers.IO) {
             app.sweepOnce()
             val dirs = app.storage.vaultDirs()
-            // A restored vault (or one WorkManager lost) gets its periodic replication.
+            // A restored vault (or one whose job the system dropped) gets its periodic replication.
             runCatching { app.replicator.ensureScheduled(dirs) }
             dirs.mapNotNull { dir -> app.storage.identityOf(dir)?.let { VaultEntry(dir, it) } }
                 .sortedWith(compareBy({ it.identity.appId }, { it.identity.origin }))
@@ -145,6 +145,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             presence = presence,
             entry = s.entry,
             inSession = sessions.any { it.vaultId == s.entry.dir.id },
+            runningStats = { app.pairing.runningStats(s.entry.dir.id) },
             onRewrap = { screen = Screen.Rewrap(s.entry) },
             onDeleted = ::home,
             onBack = ::home,

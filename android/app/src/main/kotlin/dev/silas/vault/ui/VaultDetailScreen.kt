@@ -54,6 +54,8 @@ fun VaultDetailScreen(
     entry: VaultEntry,
     /** The vault pairs or serves a browser now. */
     inSession: Boolean,
+    /** The running session's stats (with the container's size), or null without one. */
+    runningStats: suspend () -> VaultStats?,
     onRewrap: () -> Unit,
     onDeleted: () -> Unit,
     onBack: () -> Unit,
@@ -90,7 +92,7 @@ fun VaultDetailScreen(
         }
     }
 
-    LaunchedEffect(entry.dir.id) {
+    LaunchedEffect(entry.dir.id, inSession) {
         needsRewrap = try {
             manager.needsRewrap(entry.dir)
         } catch (e: Exception) {
@@ -98,7 +100,9 @@ fun VaultDetailScreen(
             false
         }
         try {
-            stats = manager.stats(entry.dir)
+            // During a session its handle has the figures; otherwise a locked handle.
+            stats = runningStats() ?: manager.stats(entry.dir)
+            statsError = null
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             statsError = e.userMessage()

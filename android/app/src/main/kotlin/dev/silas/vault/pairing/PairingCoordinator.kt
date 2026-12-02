@@ -46,6 +46,7 @@ import uniffi.vault_ffi.FfiException
 import uniffi.vault_ffi.SessionListener
 import uniffi.vault_ffi.SessionStateFfi
 import uniffi.vault_ffi.VaultHandle
+import uniffi.vault_ffi.VaultStats
 
 /** The pairing the screens show: its vault (null when no vault matched) and machine state. */
 data class PairingView(val vaultId: String?, val state: State)
@@ -458,8 +459,11 @@ class PairingCoordinator(
             return
         }
         if (e.closed) {
-            handle.close()
-            release(e)
+            try {
+                manager.closeSaved(handle)
+            } finally {
+                release(e)
+            }
             return
         }
         e.handle = handle
@@ -564,10 +568,12 @@ class PairingCoordinator(
             withContext(NonCancellable) {
                 if (graceful) withTimeoutOrNull(ANSWER_GRACE_MS) { e.sessionOver.await() }
                 if (h != null) {
+                    // Locked, its anti-rollback state saved (or kept by
+                    // vault-ffi for the phone's unlock), and only then the
+                    // vault given to the next handle.
                     try {
-                        h.lock()
+                        manager.closeSaved(h)
                     } finally {
-                        h.close()
                         release(e)
                     }
                 }
@@ -585,6 +591,24 @@ class PairingCoordinator(
         if (e.lockHeld) {
             e.lockHeld = false
             locks.of(e.id).unlock()
+        }
+    }
+
+    /**
+     * The stats of [vaultId]'s running session (the container is unlocked,
+     * so they include its size), or null when it serves no browser.
+     */
+    suspend fun runningStats(vaultId: String): VaultStats? {
+        val h = withContext(Dispatchers.Main.immediate) {
+            entries[vaultId]?.takeIf { it.machine.state is State.Running }?.handle
+        } ?: return null
+        return try {
+            h.stats()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (x: Exception) {
+            // The session ended meanwhile (the handle is closed).
+            null
         }
     }
 

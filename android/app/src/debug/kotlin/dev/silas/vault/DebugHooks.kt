@@ -16,7 +16,7 @@ object DebugHooks {
     var replicatorOverride: Replicator? = null
 }
 
-/** Instrumented tests: the replicator WorkManager's jobs run (null restores the app's own). */
+/** Instrumented tests: the replicator the JobScheduler jobs run (null restores the app's own). */
 fun VaultApp.replaceReplicatorForTest(replicator: Replicator?) {
     DebugHooks.replicatorOverride = replicator
 }

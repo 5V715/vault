@@ -68,8 +68,16 @@ fun writeAtomically(file: File, bytes: ByteArray) {
     }
 }
 
-/** The vaults directory and its sealed files. */
-class VaultStorage(context: Context, private val keys: VaultKeys) : VaultRepository {
+/**
+ * The vaults directory and its sealed files. [wrapHighWater] lets
+ * instrumented tests put a slow or failing K_bg stand-in around the
+ * high-water store; the app keeps the default.
+ */
+class VaultStorage(
+    context: Context,
+    private val keys: VaultKeys,
+    private val wrapHighWater: (HighWaterStore) -> HighWaterStore = { it },
+) : VaultRepository {
     val vaultsRoot: File = File(context.noBackupFilesDir, "vaults")
     private val random = SecureRandom()
 
@@ -164,7 +172,7 @@ class VaultStorage(context: Context, private val keys: VaultKeys) : VaultReposit
     }
 
     /** The high-water store vault-ffi calls for [dir]. */
-    fun highWaterStore(dir: VaultDir): HighWaterStore = SealedHighWaterStore(this, dir)
+    fun highWaterStore(dir: VaultDir): HighWaterStore = wrapHighWater(SealedHighWaterStore(this, dir))
 
     private companion object {
         val ID = Regex("^[0-9a-f]{32}$")

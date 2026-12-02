@@ -16,7 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import uniffi.vault_ffi.CreatedVault
 import uniffi.vault_ffi.FactoryConfig
+import uniffi.vault_ffi.FfiException
 import uniffi.vault_ffi.NamedReplica
 import uniffi.vault_ffi.ReplicaTarget
 import uniffi.vault_ffi.VaultFactory
@@ -83,28 +85,36 @@ class VaultManager(
 
     /**
      * Creates a vault for [identity]. Order: K_bg (vault-ffi saves the first
-     * high-water mark during create), the container, the manifest key sealed,
-     * K_auth, the CRK wrapped after a BiometricPrompt. The identity file, which
-     * marks the vault complete, is written by [confirmCreated] once the user
-     * has confirmed the recovery key. Any failure or cancellation deletes
-     * everything written so far.
+     * high-water mark during create), K_auth and the BiometricPrompt for its
+     * cipher, then the container (its CRK wrapped at once: the plaintext CRK
+     * never waits for the user) and the manifest key sealed. The identity
+     * file, which marks the vault complete, is written by [confirmCreated]
+     * once the user has confirmed the recovery key. Any failure or
+     * cancellation deletes everything written so far.
      */
     suspend fun create(identity: VaultIdentity, presence: UserPresence): Created = withContext(Dispatchers.IO) {
         if (storage.exists(identity)) throw DuplicateVaultException(identity)
         val dir = storage.newVaultDir()
         try {
             keys.createBackgroundKey(dir.id)
-            val created = factory.create(dir.container.path, identity.appId, identity.origin, storage.highWaterStore(dir))
+            var created: CreatedVault? = null
             try {
-                created.handle.lock()
-                storage.writeSealed(dir, VaultDir.KIND_MANIFEST_KEY, created.manifestKey)
-                wrapAndStoreCrk(dir, created.crk, presence)
+                wrapCrkAfterPrompt(dir, presence) {
+                    factory.create(dir.container.path, identity.appId, identity.origin, storage.highWaterStore(dir))
+                        .also { created = it }
+                        .crk
+                }
+                val c = checkNotNull(created)
+                c.handle.lock()
+                storage.writeSealed(dir, VaultDir.KIND_MANIFEST_KEY, c.manifestKey)
+                Created(dir, identity, c.recoveryKey)
             } finally {
-                created.crk.fill(0)
-                created.manifestKey.fill(0)
-                created.handle.close()
+                created?.let {
+                    it.crk.fill(0)
+                    it.manifestKey.fill(0)
+                    it.handle.close()
+                }
             }
-            Created(dir, identity, created.recoveryKey)
         } catch (t: Throwable) {
             discard(dir)
             throw t
@@ -132,7 +142,8 @@ class VaultManager(
      * coroutine aborts vault-ffi's restore (it removes its staging directory)
      * and deletes the vault directory and keys. The container is complete
      * before K_auth is created; K_bg exists from the start because vault-ffi
-     * saves the high-water mark during the restore.
+     * saves the high-water mark during the restore. The CRK is taken from the
+     * recovery key only after the BiometricPrompt passed.
      */
     suspend fun restore(source: ReplicaTarget, recoveryKey: String, presence: UserPresence): VaultIdentity = withContext(Dispatchers.IO) {
         val dir = storage.newVaultDir()
@@ -153,11 +164,8 @@ class VaultManager(
                 id
             }
             // The CRK from the recovery key, wrapped under a new K_auth.
-            val crk = factory.rewrapWithRecoveryKey(dir.container.path, recoveryKey, storage.highWaterStore(dir))
-            try {
-                wrapAndStoreCrk(dir, crk, presence)
-            } finally {
-                crk.fill(0)
+            wrapCrkAfterPrompt(dir, presence) {
+                factory.rewrapWithRecoveryKey(dir.container.path, recoveryKey, storage.highWaterStore(dir))
             }
             storage.writeIdentity(dir, identity)
             identity
@@ -177,19 +185,17 @@ class VaultManager(
     /**
      * Re-wrap after K_auth was invalidated: the recovery key opens the local
      * container (against its high-water mark), then a new K_auth (replacing the
-     * invalidated one) wraps the CRK. If the prompt is cancelled or anything
-     * fails, the new K_auth is deleted again, so the vault still shows
-     * "Re-wrap" (the wrapped file is replaced only on success).
+     * invalidated one) wraps the CRK. The prompt comes first: the CRK is taken
+     * from the recovery key only once it passed (a wrong recovery key is
+     * therefore reported after the prompt). If the prompt is cancelled or
+     * anything fails, the new K_auth is deleted again, so the vault still
+     * shows "Re-wrap" (the wrapped file is replaced only on success).
      */
     suspend fun rewrap(dir: VaultDir, recoveryKey: String, presence: UserPresence) = withContext(Dispatchers.IO) {
-        // Under the vault's lock: a replication run writing the anti-rollback
-        // state at the same time would overwrite the raised mark (or vice versa).
+        // Under the vault's lock: one handle per container at a time.
         locks.of(dir.id).withLock {
-            val crk = factory.rewrapWithRecoveryKey(dir.container.path, recoveryKey, storage.highWaterStore(dir))
-            try {
-                wrapAndStoreCrk(dir, crk, presence)
-            } finally {
-                crk.fill(0)
+            wrapCrkAfterPrompt(dir, presence) {
+                factory.rewrapWithRecoveryKey(dir.container.path, recoveryKey, storage.highWaterStore(dir))
             }
         }
     }
@@ -218,11 +224,59 @@ class VaultManager(
         }
     }
 
-    /** Opens [dir] locked, for stats; the caller closes the handle. */
+    /**
+     * Opens [dir] locked. The caller holds the vault's lock and gives the
+     * handle back with [closeSaved] before releasing it (or uses [withHandle]).
+     */
     suspend fun open(dir: VaultDir): VaultHandle = factory.open(dir.container.path, storage.highWaterStore(dir))
 
+    /**
+     * Locks [handle], saves its anti-rollback state and closes it: call it
+     * before the vault's lock is released, so the next handle reads every
+     * mark this one saw. Returns false if the state could not be saved (K_bg
+     * refuses while the phone is locked): vault-ffi keeps it in memory and
+     * saves it with the next handle's save or at [flushPendingStates].
+     */
+    suspend fun closeSaved(handle: VaultHandle): Boolean = withContext(NonCancellable) {
+        try {
+            handle.lock()
+            try {
+                handle.flushState()
+                true
+            } catch (e: FfiException) {
+                false
+            }
+        } finally {
+            handle.close()
+        }
+    }
+
+    /** Opens [dir] locked for [block], then [closeSaved] (also when cancelled). */
+    suspend fun <T> withHandle(dir: VaultDir, block: suspend (VaultHandle) -> T): T {
+        val handle = open(dir)
+        try {
+            return block(handle)
+        } finally {
+            closeSaved(handle)
+        }
+    }
+
+    /**
+     * Saves every vault state whose save failed while the phone was locked
+     * (the app calls it when the phone is unlocked). True if nothing is left
+     * unsaved.
+     */
+    suspend fun flushPendingStates(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            factory.flushPendingStates()
+            true
+        } catch (e: FfiException) {
+            false
+        }
+    }
+
     /** Throws [VaultBusyException] while a session or replication holds the vault. */
-    suspend fun stats(dir: VaultDir): VaultStats = withVault(dir) { open(dir).use { it.stats() } }
+    suspend fun stats(dir: VaultDir): VaultStats = withVault(dir) { withHandle(dir) { it.stats() } }
 
     /**
      * "Compact now": after the fingerprint/PIN prompt (the approval's unlock
@@ -235,7 +289,7 @@ class VaultManager(
         if (needsRewrap(dir)) throw AuthKeyInvalidatedException()
         val crk = unwrapCrk(dir, presence)
         try {
-            open(dir).use { it.compactWithCrk(crk) }.toLong()
+            withHandle(dir) { it.compactWithCrk(crk) }.toLong()
         } finally {
             crk.fill(0)
         }
@@ -277,7 +331,13 @@ class VaultManager(
         }
     }
 
-    private suspend fun wrapAndStoreCrk(dir: VaultDir, crk: ByteArray, presence: UserPresence) {
+    /**
+     * A new K_auth and the BiometricPrompt for its cipher first; only then
+     * [obtainCrk] (vault-ffi hands out the CRK), wrapped and stored at once
+     * and wiped. So the plaintext CRK never sits in memory while the prompt
+     * waits for the user.
+     */
+    private suspend fun wrapCrkAfterPrompt(dir: VaultDir, presence: UserPresence, obtainCrk: suspend () -> ByteArray) {
         // Marks "K_auth and crk.wrapped may not match" until the new file is in
         // place, even if the process dies in between (then needsRewrap is true).
         writeAtomically(dir.rewrapPending, ByteArray(0))
@@ -285,7 +345,14 @@ class VaultManager(
         try {
             val cipher = presence.authenticate(PROTECT_TITLE, keys.authCipherForWrap(dir.id))
                 ?: throw PresenceCancelledException()
-            writeAtomically(dir.wrappedCrk, keys.wrapCrk(dir.id, cipher, crk))
+            // Wiped on every path, a failed wrap included.
+            var crk: ByteArray? = null
+            try {
+                crk = obtainCrk()
+                writeAtomically(dir.wrappedCrk, keys.wrapCrk(dir.id, cipher, crk))
+            } finally {
+                crk?.fill(0)
+            }
             if (!dir.rewrapPending.delete()) throw java.io.IOException("cannot clear the re-wrap marker")
         } catch (t: Throwable) {
             // The wrapped file (if any) is under the old key: K_auth must not
