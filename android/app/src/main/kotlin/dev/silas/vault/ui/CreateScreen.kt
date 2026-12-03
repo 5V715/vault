@@ -8,6 +8,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +52,9 @@ fun CreateScreen(
     presence: UserPresence,
     prefillAppId: String,
     prefillOrigin: String,
+    fromScan: Boolean = false,
     onDone: () -> Unit,
+    onScanNext: () -> Unit = onDone,
     onBack: () -> Unit,
 ) {
     var step by remember { mutableStateOf<CreateStep>(CreateStep.Form) }
@@ -143,7 +146,10 @@ fun CreateScreen(
                     }
                 },
             )
-            CreateStep.Done -> {
+            CreateStep.Done -> if (fromScan) {
+                // The scanned code is long gone (60 s lifetime): open the scanner for the browser's new one.
+                LaunchedEffect(Unit) { onScanNext() }
+            } else {
                 Text("The vault is ready.", style = MaterialTheme.typography.titleLarge)
                 Text("Scan a pairing code in the browser app to use it.")
                 Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }

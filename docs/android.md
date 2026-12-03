@@ -98,9 +98,12 @@ A vault belongs to exactly one **app id and origin**, for example `vault-todo` a
 `https://todo.example`. `https://192.168.1.20:8443` is a different origin and needs its
 own vault.
 
-1. **Create a vault**: type the app id and the origin. (After scanning a code for an app
-   that has no vault, "No vault for this app" offers to create one, pre-filled. Pairing
-   never creates a vault by itself.)
+1. **Create a vault**: type the app id and the origin. On a fresh install, start with
+   **Scan a pairing code** instead: for an app that has no vault, "No vault for this app"
+   offers to create one, pre-filled. Once it is created (screen lock, recovery key,
+   re-entry) the scanner opens again ("Vault ready. Scan the browser's new code."): the
+   browser's code is valid for only 60 s, so the app keeps none and you scan a new one.
+   Pairing never creates a vault by itself.
 2. Confirm with your fingerprint or screen lock. The app creates the container, then the
    vault's Keystore key, which wraps the container's root key.
 3. The **recovery key** is shown once: 16 groups. Write it down on paper. Screenshots are

@@ -40,15 +40,17 @@ import kotlinx.coroutines.withContext
 private sealed interface Screen {
     data object List : Screen
 
-    data class Create(val appId: String = "", val origin: String = "") : Screen
+    /** [fromScan]: started from a "No vault for this app" scan; the done step then opens the scanner. */
+    data class Create(val appId: String = "", val origin: String = "", val fromScan: Boolean = false) : Screen
+
+    /** The scanner; [afterCreate] adds "Vault ready. Scan the browser's new code." */
+    data class Scan(val afterCreate: Boolean = false) : Screen
 
     data object Restore : Screen
 
     data class Detail(val entry: VaultEntry) : Screen
 
     data class Rewrap(val entry: VaultEntry) : Screen
-
-    data object Scan : Screen
 
     data object Settings : Screen
 
@@ -120,7 +122,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             onOpen = { screen = Screen.Detail(it) },
             onCreate = { screen = Screen.Create() },
             onRestore = { screen = Screen.Restore },
-            onScan = { screen = Screen.Scan },
+            onScan = { screen = Screen.Scan() },
             sessions = sessions,
             onStopSession = pairing::stopSession,
             footer = {
@@ -134,7 +136,9 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             presence = presence,
             prefillAppId = s.appId,
             prefillOrigin = s.origin,
+            fromScan = s.fromScan,
             onDone = ::home,
+            onScanNext = { screen = Screen.Scan(afterCreate = true) },
             onBack = ::home,
         )
         Screen.Restore -> RestoreScreen(app.manager, presence, onDone = ::home, onBack = ::home)
@@ -159,7 +163,8 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             onBack = { screen = Screen.Detail(s.entry) },
         )
         Screen.Settings -> SettingsScreen(app.settings, onSaved = { app.manager.applyLockSettings(it) }, onBack = ::home)
-        Screen.Scan -> ScanScreen(
+        is Screen.Scan -> ScanScreen(
+            afterCreate = s.afterCreate,
             pairing = pairing,
             lifecycleOwner = owner,
             onStarted = { screen = Screen.Pairing },
@@ -181,7 +186,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
                         // Pre-filled only with a valid identity: an offer's text is
                         // browser-supplied and would show unescaped in the fields.
                         screen = if (VaultIdentity.of(offer.appId, offer.origin) is Checked.Valid) {
-                            Screen.Create(offer.appId, offer.origin)
+                            Screen.Create(offer.appId, offer.origin, fromScan = true)
                         } else {
                             Screen.Create()
                         }

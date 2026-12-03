@@ -9,7 +9,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.silas.vault.core.Checked
 import dev.silas.vault.core.EndReason
+import dev.silas.vault.core.VaultIdentity
 import dev.silas.vault.core.PairingMachine.State
 import dev.silas.vault.core.PairingOutcome
 import kotlinx.coroutines.runBlocking
@@ -177,6 +179,36 @@ class PairingTest {
             assertEquals(1, again.prompts)
             assertEquals("hello from the browser", standIn.ok("/get?k=greeting"))
     
+        }
+    }
+
+    /**
+     * A code for an app without a vault ends with "No vault for this app" and
+     * dials nothing; after that identity's vault is created, a fresh offer for
+     * it pairs (the app keeps no code: the user scans the browser's new one).
+     */
+    @Test
+    fun unknown_app_scan_then_create_then_fresh_scan_pairs() {
+        with(h) {
+            val app2 = "scan-new"
+            val first = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(first) })
+            val offer = (awaitEnded().outcome as PairingOutcome.NoVaultForApp).offer
+            assertEquals(app2, offer.appId)
+            assertFalse("nothing dialed, no service", SessionService.running.value)
+            coordinator.dismiss()
+            awaitTrue("the ended pairing to clear") { coordinator.pairing.value == null }
+
+            val created = (VaultIdentity.of(offer.appId, offer.origin) as Checked.Valid).value
+            runBlocking { manager.create(created, PassingPresence()).also { manager.confirmCreated(it) } }
+
+            val fresh = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(fresh) })
+            val request = (awaitState("the approval prompt") { it is State.AwaitingApproval } as State.AwaitingApproval).request
+            assertEquals(app2, request.appId)
+            coordinator.deny()
+            awaitEnded()
+            awaitServiceStopped()
         }
     }
 

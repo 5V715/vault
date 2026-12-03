@@ -59,6 +59,7 @@ private fun Context.granted(permission: String) =
 fun ScanScreen(
     pairing: PairingCoordinator,
     lifecycleOwner: LifecycleOwner,
+    afterCreate: Boolean = false,
     onStarted: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -119,6 +120,7 @@ fun ScanScreen(
     }
 
     VaultScaffold("Scan the pairing code", onBack = onBack) {
+        if (afterCreate) Text("Vault ready. Scan the browser's new code.", style = MaterialTheme.typography.titleMedium)
         Text(
             "Open the app in the browser and scan the code it shows.",
             style = MaterialTheme.typography.bodyLarge,
