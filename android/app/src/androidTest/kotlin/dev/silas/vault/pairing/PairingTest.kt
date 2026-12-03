@@ -11,7 +11,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.silas.vault.core.Checked
 import dev.silas.vault.core.EndReason
-import dev.silas.vault.core.ScanToCreate
 import dev.silas.vault.core.VaultIdentity
 import dev.silas.vault.core.PairingMachine.State
 import dev.silas.vault.core.PairingOutcome
@@ -184,18 +183,17 @@ class PairingTest {
     }
 
     /**
-     * Scan-to-create: a code for an app without a vault ends with "No vault for
-     * this app" (nothing dialed); after the vault for exactly that identity is
-     * created, scanning the same code again carries on to the approval.
+     * A code for an app without a vault ends with "No vault for this app" and
+     * dials nothing; after that identity's vault is created, a fresh offer for
+     * it pairs (the app keeps no code: the user scans the browser's new one).
      */
     @Test
-    fun scan_create_then_continue_pairs() {
+    fun unknown_app_scan_then_create_then_fresh_scan_pairs() {
         with(h) {
             val app2 = "scan-new"
-            val qr = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
-            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(qr) })
-            val ended = awaitEnded()
-            val offer = (ended.outcome as PairingOutcome.NoVaultForApp).offer
+            val first = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(first) })
+            val offer = (awaitEnded().outcome as PairingOutcome.NoVaultForApp).offer
             assertEquals(app2, offer.appId)
             assertFalse("nothing dialed, no service", SessionService.running.value)
             coordinator.dismiss()
@@ -204,9 +202,8 @@ class PairingTest {
             val created = (VaultIdentity.of(offer.appId, offer.origin) as Checked.Valid).value
             runBlocking { manager.create(created, PassingPresence()).also { manager.confirmCreated(it) } }
 
-            // The same code, as the create screen hands it back (ScanToCreate.continuation).
-            assertEquals(qr, ScanToCreate.continuation(qr, offer, created))
-            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(qr) })
+            val fresh = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(fresh) })
             val request = (awaitState("the approval prompt") { it is State.AwaitingApproval } as State.AwaitingApproval).request
             assertEquals(app2, request.appId)
             coordinator.deny()

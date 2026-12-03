@@ -21,10 +21,8 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.LifecycleOwner
 import dev.silas.vault.core.Checked
-import dev.silas.vault.core.Offer
 import dev.silas.vault.core.VaultIdentity
 import dev.silas.vault.vault.BiometricPresence
-import dev.silas.vault.pairing.ScanResult
 import dev.silas.vault.ui.CreateScreen
 import dev.silas.vault.ui.PairingScreen
 import dev.silas.vault.ui.RestoreScreen
@@ -42,21 +40,17 @@ import kotlinx.coroutines.withContext
 private sealed interface Screen {
     data object List : Screen
 
-    /**
-     * [code] (the scanned pairing text, a secret) and [offer] are set only when coming from
-     * "No vault for this app"; in memory only, dropped when the screen is left.
-     */
-    class Create(val appId: String = "", val origin: String = "", val offer: Offer? = null, val code: String? = null) : Screen {
-        override fun toString() = "Create"
-    }
+    /** [fromScan]: started from a "No vault for this app" scan; the done step then opens the scanner. */
+    data class Create(val appId: String = "", val origin: String = "", val fromScan: Boolean = false) : Screen
+
+    /** The scanner; [afterCreate] adds "Vault ready. Scan the browser's new code." */
+    data class Scan(val afterCreate: Boolean = false) : Screen
 
     data object Restore : Screen
 
     data class Detail(val entry: VaultEntry) : Screen
 
     data class Rewrap(val entry: VaultEntry) : Screen
-
-    data object Scan : Screen
 
     data object Settings : Screen
 
@@ -100,8 +94,6 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
     val catalog = remember { VaultCatalog(app.storage) }
     val pairing = remember { app.pairing }
     val sessions by pairing.running.collectAsState()
-    // The last scanned pairing text (a secret): in memory only, never saveable; dropped when the pairing screen is left.
-    var lastScan by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(reload) {
         vaults = withContext(Dispatchers.IO) {
@@ -114,7 +106,6 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
         }
     }
     fun home() {
-        lastScan = null
         reload++
         screen = Screen.List
     }
@@ -131,7 +122,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             onOpen = { screen = Screen.Detail(it) },
             onCreate = { screen = Screen.Create() },
             onRestore = { screen = Screen.Restore },
-            onScan = { screen = Screen.Scan },
+            onScan = { screen = Screen.Scan() },
             sessions = sessions,
             onStopSession = pairing::stopSession,
             footer = {
@@ -145,20 +136,9 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             presence = presence,
             prefillAppId = s.appId,
             prefillOrigin = s.origin,
-            offer = s.offer,
-            code = s.code,
-            onContinue = { code ->
-                // The code is used once: whatever happens, it is not kept.
-                lastScan = null
-                when (val r = pairing.scan(code)) {
-                    ScanResult.Started -> {
-                        screen = Screen.Pairing
-                        null
-                    }
-                    is ScanResult.Rejected -> r.message
-                }
-            },
+            fromScan = s.fromScan,
             onDone = ::home,
+            onScanNext = { screen = Screen.Scan(afterCreate = true) },
             onBack = ::home,
         )
         Screen.Restore -> RestoreScreen(app.manager, presence, onDone = ::home, onBack = ::home)
@@ -183,13 +163,11 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             onBack = { screen = Screen.Detail(s.entry) },
         )
         Screen.Settings -> SettingsScreen(app.settings, onSaved = { app.manager.applyLockSettings(it) }, onBack = ::home)
-        Screen.Scan -> ScanScreen(
+        is Screen.Scan -> ScanScreen(
+            afterCreate = s.afterCreate,
             pairing = pairing,
             lifecycleOwner = owner,
-            onStarted = { text ->
-                lastScan = text
-                screen = Screen.Pairing
-            },
+            onStarted = { screen = Screen.Pairing },
             onBack = ::home,
         )
         Screen.Pairing -> {
@@ -208,14 +186,13 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
                         // Pre-filled only with a valid identity: an offer's text is
                         // browser-supplied and would show unescaped in the fields.
                         screen = if (VaultIdentity.of(offer.appId, offer.origin) is Checked.Valid) {
-                            Screen.Create(offer.appId, offer.origin, offer, lastScan)
+                            Screen.Create(offer.appId, offer.origin, fromScan = true)
                         } else {
                             Screen.Create()
                         }
                     },
                     onRewrap = { id ->
                         pairing.dismiss()
-                        lastScan = null
                         val entry = vaults?.firstOrNull { it.dir.id == id }
                         screen = if (entry != null) Screen.Rewrap(entry) else Screen.List
                     },

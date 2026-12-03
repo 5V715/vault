@@ -83,15 +83,15 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 - [ ] Scan a pairing QR from a **laptop screen** (normal brightness, 20–50 cm, slight
       angle): it is read within a few seconds.
 - [ ] A **non-vault QR** (a URL) shows "not a vault pairing code" and nothing else
+      happens.
 - [ ] **Scan-to-create**: on a fresh install (no vaults) the start screen shows **Scan a
       pairing code** first. Scan a code: "No vault for this app" → create (pre-filled),
-      recovery key, re-entry → "Vault created. Connecting to the browser…" and the
-      approval screen appears without a second scan.
-- [ ] Same, but **edit the app id or origin** before creating: no automatic pairing, the
-      done step says "The vault is ready." and you scan again.
-- [ ] **Back during create** (form screen) or discarding the vault: nothing is dialed, and
-      scanning later needs the browser's code again.
-      happens.
+      recovery key, re-entry → the scanner opens at once with "Vault ready. Scan the
+      browser's new code."; scan the browser's new code and pair as usual.
+- [ ] Same, but **edit the app id or origin** before creating: the done step says "The
+      vault is ready." as before (no scanner).
+- [ ] **Back** on the form (or discarding the vault) and **Back** on that scanner both
+      return to the start screen; nothing is dialed.
 - [ ] **Camera permission denied** (and "don't ask again"): the scanner offers the app's
       settings; after allowing it there, scanning works.
 - [ ] An **expired** code (wait > 60 s after the page shows it) and an **unreachable relay**

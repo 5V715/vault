@@ -59,7 +59,8 @@ private fun Context.granted(permission: String) =
 fun ScanScreen(
     pairing: PairingCoordinator,
     lifecycleOwner: LifecycleOwner,
-    onStarted: (text: String) -> Unit,
+    afterCreate: Boolean = false,
+    onStarted: () -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -108,7 +109,7 @@ fun ScanScreen(
         busy = true
         scope.launch {
             when (val r = pairing.scan(text)) {
-                ScanResult.Started -> started(text)
+                ScanResult.Started -> started()
                 is ScanResult.Rejected -> {
                     message = r.message
                     delay(REJECT_PAUSE_MS)
@@ -119,6 +120,7 @@ fun ScanScreen(
     }
 
     VaultScaffold("Scan the pairing code", onBack = onBack) {
+        if (afterCreate) Text("Vault ready. Scan the browser's new code.", style = MaterialTheme.typography.titleMedium)
         Text(
             "Open the app in the browser and scan the code it shows.",
             style = MaterialTheme.typography.bodyLarge,

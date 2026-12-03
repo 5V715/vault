@@ -21,11 +21,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import dev.silas.vault.vault.UserPresence
 import dev.silas.vault.vault.VaultManager
 import dev.silas.vault.core.Checked
-import dev.silas.vault.core.Offer
 import dev.silas.vault.core.RecoveryConfirmation
-import dev.silas.vault.core.ScanToCreate
 import dev.silas.vault.core.VaultCatalog
-import dev.silas.vault.core.VaultIdentity
 import java.security.SecureRandom
 import kotlin.random.asKotlinRandom
 import kotlinx.coroutines.launch
@@ -40,7 +37,7 @@ private sealed interface CreateStep {
 
     class Confirm(val created: VaultManager.Created, val check: RecoveryConfirmation) : CreateStep
 
-    class Done(val created: VaultIdentity) : CreateStep
+    data object Done : CreateStep
 }
 
 /**
@@ -55,10 +52,9 @@ fun CreateScreen(
     presence: UserPresence,
     prefillAppId: String,
     prefillOrigin: String,
-    offer: Offer? = null,
-    code: String? = null,
-    onContinue: suspend (code: String) -> String? = { null },
+    fromScan: Boolean = false,
     onDone: () -> Unit,
+    onScanNext: () -> Unit = onDone,
     onBack: () -> Unit,
 ) {
     var step by remember { mutableStateOf<CreateStep>(CreateStep.Form) }
@@ -71,12 +67,7 @@ fun CreateScreen(
     // while the key is shown and checked, Back (button and system) does nothing:
     // the vault becomes complete only after the check (confirmCreated); an
     // abandoned one is removed at the next start.
-    // Hoisted so Back can wait: while "Connecting to the browser" runs, Back does nothing
-    // (the scan returns at once; it never races with leaving).
-    var continueFailure by remember { mutableStateOf<String?>(null) }
-    val done = step as? CreateStep.Done
-    val continuing = done != null && continueFailure == null && ScanToCreate.continuation(code, offer, done.created) != null
-    val back = if (step == CreateStep.Form || (done != null && !continuing)) onBack else null
+    val back = if (step == CreateStep.Form || step == CreateStep.Done) onBack else null
     BackHandler(enabled = back == null) {}
     VaultScaffold("Create a vault", back) {
         when (val s = step) {
@@ -136,7 +127,7 @@ fun CreateScreen(
                     scope.launch {
                         step = try {
                             manager.confirmCreated(s.created)
-                            CreateStep.Done(s.created.identity)
+                            CreateStep.Done
                         } catch (e: Exception) {
                             if (e is kotlinx.coroutines.CancellationException) throw e
                             error = e.userMessage()
@@ -155,18 +146,13 @@ fun CreateScreen(
                     }
                 },
             )
-            is CreateStep.Done -> {
-                // Same code, same identity as created: pairing goes on without a second scan.
-                val next = remember(s) { ScanToCreate.continuation(code, offer, s.created) }
-                if (next != null && continueFailure == null) {
-                    Text("Vault created. Connecting to the browser…", style = MaterialTheme.typography.titleLarge)
-                    LaunchedEffect(s) { continueFailure = onContinue(next) ?: "" }
-                } else {
-                    Text("The vault is ready.", style = MaterialTheme.typography.titleLarge)
-                    continueFailure?.takeIf { it.isNotEmpty() }?.let { ErrorText(it) }
-                    Text("Scan a pairing code in the browser app to use it.")
-                    Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
-                }
+            CreateStep.Done -> if (fromScan) {
+                // The scanned code is long gone (60 s lifetime): open the scanner for the browser's new one.
+                LaunchedEffect(Unit) { onScanNext() }
+            } else {
+                Text("The vault is ready.", style = MaterialTheme.typography.titleLarge)
+                Text("Scan a pairing code in the browser app to use it.")
+                Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
             }
         }
     }
