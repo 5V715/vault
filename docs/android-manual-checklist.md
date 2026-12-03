@@ -88,8 +88,9 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
       pairing code** first. Scan a code: "No vault for this app" → create (pre-filled),
       recovery key, re-entry → the scanner opens at once with "Vault ready. Scan the
       browser's new code."; scan the browser's new code and pair as usual.
-- [ ] Same, but **edit the app id or origin** before creating: the done step says "The
-      vault is ready." as before (no scanner).
+- [ ] Same, but **edit the app id or origin** before creating: the scanner still opens;
+      scanning the browser's code then pairs only if it matches the created vault
+      (otherwise "No vault for this app" again).
 - [ ] **Back** on the form (or discarding the vault) and **Back** on that scanner both
       return to the start screen; nothing is dialed.
 - [ ] **Camera permission denied** (and "don't ask again"): the scanner offers the app's

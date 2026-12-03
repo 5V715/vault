@@ -50,5 +50,4 @@ vault the user has to scan the same code a second time.
 
 ## Left to the builder
 
-Exact wording of the done step while continuing ("Vault created. Connecting to
-the browser…"), test structure.
+Test structure.

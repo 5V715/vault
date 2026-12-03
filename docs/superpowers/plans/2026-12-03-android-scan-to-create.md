@@ -1,5 +1,7 @@
 # Android scan-to-create Implementation Plan
 
+> **Superseded in part (2026-12-03):** after the final review the owner chose "open the scanner after create"; the kept-code continuation and `ScanToCreate` below were not shipped. The spec is authoritative.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A fresh install can start with "Scan a pairing code", create the vault the code asks for, and continue pairing with the same code without a second scan.

@@ -103,7 +103,6 @@ own vault.
    offers to create one, pre-filled. Once it is created (screen lock, recovery key,
    re-entry) the scanner opens again ("Vault ready. Scan the browser's new code."): the
    browser's code is valid for only 60 s, so the app keeps none and you scan a new one.
-   (If you edited the app id or origin, the usual "The vault is ready." step is shown.)
    Pairing never creates a vault by itself.
 2. Confirm with your fingerprint or screen lock. The app creates the container, then the
    vault's Keystore key, which wraps the container's root key.
