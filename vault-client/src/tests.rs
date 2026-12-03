@@ -269,6 +269,40 @@ fn evict_is_noop_for_staged_put_if_absent() {
 }
 
 #[test]
+fn evict_is_noop_during_flush() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        a.put(b"k", b"old").await.unwrap();
+        a.flush_commit().await.unwrap();
+        a.put(b"k", b"new").await.unwrap();
+        // Hold the vault's write path: the flush has taken the buffered write
+        // (no longer dirty) but has not committed it.
+        st.knobs.hold.store(true, Ordering::SeqCst);
+        let before = st.knobs.writes_started.load(Ordering::SeqCst);
+        let flusher = a.clone();
+        let flush = sp
+            .spawn_local_with_handle(async move { flusher.flush_commit().await })
+            .unwrap();
+        eventually("flush reaches the vault", || {
+            st.knobs.writes_started.load(Ordering::SeqCst) > before
+        })
+        .await;
+        a.evict(b"k");
+        assert_eq!(a.sizes(), (1, 0), "entry kept while the flush runs");
+        assert_eq!(a.get(b"k").await.unwrap(), Some(b"new".to_vec()));
+        st.knobs.hold.store(false, Ordering::SeqCst);
+        flush.await.unwrap();
+        // Flush over: committed, so evictable again.
+        a.evict(b"k");
+        assert_eq!(a.sizes(), (0, 0));
+        assert_eq!(a.get(b"k").await.unwrap(), Some(b"new".to_vec()));
+    });
+}
+
+#[test]
 fn a_failed_commit_kills_the_backend() {
     let st = Stack::new();
     let mut pool = LocalPool::new();

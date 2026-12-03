@@ -36,6 +36,8 @@ struct State {
     scanned: Vec<Vec<u8>>,
     /// The vault holds staged writes (from `put_if_absent`) not yet committed.
     staged_remote: bool,
+    /// A `flush_commit` is between taking the buffered writes and its end.
+    flushing: bool,
     dead: bool,
 }
 
@@ -43,20 +45,34 @@ impl State {
     fn complete_for(&self, prefix: &[u8]) -> bool {
         self.clear_pending || self.scanned.iter().any(|s| prefix.starts_with(s))
     }
-}
 
-impl State {
     /// Drop the clean cache entry at `key` (see [`RemoteBackend::evict`]).
     fn evict(&mut self, key: &[u8]) {
         // Dead: nothing cached. `clear_pending`: a missing key would read as absent.
         // `staged_remote`: we cannot tell which clean entries are staged-only.
-        if self.dead || self.clear_pending || self.staged_remote || self.dirty.contains(key) {
+        // `flushing`: the writes were taken from `dirty` but may not have reached
+        // the vault yet, so the cache is still their only record.
+        if self.dead
+            || self.clear_pending
+            || self.staged_remote
+            || self.flushing
+            || self.dirty.contains(key)
+        {
             return;
         }
         // Dropping the entry wipes a value (`Zeroizing`).
         if self.cache.remove(key).is_some() {
             self.scanned.retain(|p| !key.starts_with(p));
         }
+    }
+}
+
+/// Clears `State::flushing` when a flush ends, however it ends.
+struct FlushingGuard<'a>(&'a Inner);
+
+impl Drop for FlushingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.borrow_mut().flushing = false;
     }
 }
 
@@ -303,8 +319,11 @@ impl RemoteBackend {
             if clear {
                 s.scanned.push(Vec::new());
             }
+            s.flushing = true;
             (batch, clear, std::mem::take(&mut s.staged_remote))
         };
+        // Cleared on every exit, including a dropped (cancelled) flush.
+        let _flushing = FlushingGuard(&self.inner);
         if batch.is_empty() && !clear && !staged {
             return Ok(());
         }
