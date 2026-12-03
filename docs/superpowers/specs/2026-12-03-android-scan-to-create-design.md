@@ -1,6 +1,7 @@
 # Android vault: create a vault straight from a scanned pairing code
 
-Status: approved by the owner (2026-12-03, "Go as you recommend"). Small change.
+Status: approved by the owner (2026-12-03, "Go as you recommend"); revised the same day
+after the final review (owner chose "Open scanner after create"). Small change.
 
 ## Intent
 
@@ -13,41 +14,39 @@ vault the user has to scan the same code a second time.
 
 - The empty start screen offers "Scan a pairing code" as its main button (above
   "Create a vault" / "Restore a vault").
-- After creating a vault from a "No vault for this app" scan, pairing continues
-  with the same code automatically (no second scan), provided the created vault's
-  app id and origin are exactly the offer's.
+- After creating a vault from a "No vault for this app" scan, the app opens the
+  scanner straight away ("Vault ready. Scan the browser's new code."), so the next
+  step is one look at the browser, not a trip through the menus.
 
 ## Non-goals / anti-goals
 
 - Pairing never creates a vault by itself: creating stays an explicit, confirmed
   step (screen-lock prompt, recovery key, re-entry check) exactly as today.
-- No new persistence: the scanned code lives only in memory (`remember`, not
-  saveable state) between scan and the end of the create flow; it is dropped on
-  Back, on Done without continuing, and after use.
+- The app keeps no scanned code beyond the scan itself (no copy for later use):
+  a pairing code is valid for 60 s (docs/protocol/vault.md), creating a vault takes
+  minutes, so a kept code would be expired and dialing it would break the
+  protocol's "useless after 60 s" assumption.
 - No relaxation of the SAS comparison or approval screen.
 
 ## Approaches
 
-- **Chosen: re-run `PairingCoordinator.scan(code)` after a successful create.**
-  "No vault for this app" ends before anything is dialed, so the code is unused;
-  scanning it again after the create follows the normal path (vault found → serve
-  → SAS → approval). No coordinator or FFI change.
-- Rejected: keep the second manual scan (one more step for no security gain: the
-  user still compares the code and approves).
-- Rejected: a combined "create and pair" state in the pairing machine (more
-  state, same outcome).
+- **Chosen (revision): after a create that started from a scan, open the scanner.**
+  The browser shows a fresh code; the user scans it; the normal path follows
+  (vault found → serve → SAS → approval). No code is kept, nothing old is dialed.
+- Rejected (the first version): re-run `scan(code)` with the kept code after the
+  create. The 60 s mailbox lifetime expires during create almost always, and the
+  code would sit in memory (a heap dump) much longer than needed.
+- Rejected: continue only within ~50 s of the scan (rarely reachable, same kept
+  secret).
 
 ## Design
 
-- `Screen.Create` gains an optional in-memory `code` (the scanned text), set only
-  when coming from the "No vault for this app" / wrong-app outcome with a valid
-  identity.
-- Create's done step: if `code` is set and the created identity equals the offer's
-  (the user may have edited the fields), call `pairing.scan(code)` and go to the
-  pairing screen; otherwise show today's "The vault is ready. Scan a pairing code…".
-- If the browser's code has expired meanwhile, the existing pairing failure text
-  is shown; the user scans the browser's new code.
-- Empty start screen: "Scan a pairing code" shown for an empty list too.
+- `Screen.Create` gains `fromScan: Boolean` (no code). It is set when coming from
+  the "No vault for this app" outcome with a valid identity.
+- Create's done step with `fromScan`: "The vault is ready." and a primary button
+  "Scan the browser's code" that opens the scan screen (plus Done → home). Without
+  `fromScan`: today's text.
+- Empty start screen: "Scan a pairing code" shown for an empty list too, first.
 
 ## Left to the builder
 
