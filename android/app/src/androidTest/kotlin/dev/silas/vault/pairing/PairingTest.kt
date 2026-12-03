@@ -9,7 +9,10 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.silas.vault.core.Checked
 import dev.silas.vault.core.EndReason
+import dev.silas.vault.core.ScanToCreate
+import dev.silas.vault.core.VaultIdentity
 import dev.silas.vault.core.PairingMachine.State
 import dev.silas.vault.core.PairingOutcome
 import kotlinx.coroutines.runBlocking
@@ -177,6 +180,38 @@ class PairingTest {
             assertEquals(1, again.prompts)
             assertEquals("hello from the browser", standIn.ok("/get?k=greeting"))
     
+        }
+    }
+
+    /**
+     * Scan-to-create: a code for an app without a vault ends with "No vault for
+     * this app" (nothing dialed); after the vault for exactly that identity is
+     * created, scanning the same code again carries on to the approval.
+     */
+    @Test
+    fun scan_create_then_continue_pairs() {
+        with(h) {
+            val app2 = "scan-new"
+            val qr = standIn.ok("/pair?app=${enc(app2)}&origin=${enc(ORIGIN)}&device=${enc(DEVICE)}")
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(qr) })
+            val ended = awaitEnded()
+            val offer = (ended.outcome as PairingOutcome.NoVaultForApp).offer
+            assertEquals(app2, offer.appId)
+            assertFalse("nothing dialed, no service", SessionService.running.value)
+            coordinator.dismiss()
+            awaitTrue("the ended pairing to clear") { coordinator.pairing.value == null }
+
+            val created = (VaultIdentity.of(offer.appId, offer.origin) as Checked.Valid).value
+            runBlocking { manager.create(created, PassingPresence()).also { manager.confirmCreated(it) } }
+
+            // The same code, as the create screen hands it back (ScanToCreate.continuation).
+            assertEquals(qr, ScanToCreate.continuation(qr, offer, created))
+            assertEquals(ScanResult.Started, runBlocking { coordinator.scan(qr) })
+            val request = (awaitState("the approval prompt") { it is State.AwaitingApproval } as State.AwaitingApproval).request
+            assertEquals(app2, request.appId)
+            coordinator.deny()
+            awaitEnded()
+            awaitServiceStopped()
         }
     }
 

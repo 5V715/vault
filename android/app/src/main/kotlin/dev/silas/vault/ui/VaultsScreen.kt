@@ -83,7 +83,8 @@ fun VaultsScreen(
                 modifier = Modifier.fillMaxWidth().padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (!vaults.isNullOrEmpty()) {
+                // Also with no vault yet: scanning a code for an unknown app offers to create it.
+                if (vaults != null) {
                     Button(onClick = onScan, modifier = Modifier.fillMaxWidth()) { Text("Scan a pairing code") }
                 }
                 OutlinedButton(onClick = onCreate, modifier = Modifier.fillMaxWidth()) { Text("Create a vault") }

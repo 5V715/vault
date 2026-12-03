@@ -59,7 +59,7 @@ private fun Context.granted(permission: String) =
 fun ScanScreen(
     pairing: PairingCoordinator,
     lifecycleOwner: LifecycleOwner,
-    onStarted: () -> Unit,
+    onStarted: (text: String) -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -108,7 +108,7 @@ fun ScanScreen(
         busy = true
         scope.launch {
             when (val r = pairing.scan(text)) {
-                ScanResult.Started -> started()
+                ScanResult.Started -> started(text)
                 is ScanResult.Rejected -> {
                     message = r.message
                     delay(REJECT_PAUSE_MS)
