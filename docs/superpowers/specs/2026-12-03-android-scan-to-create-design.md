@@ -43,9 +43,9 @@ vault the user has to scan the same code a second time.
 
 - `Screen.Create` gains `fromScan: Boolean` (no code). It is set when coming from
   the "No vault for this app" outcome with a valid identity.
-- Create's done step with `fromScan`: "The vault is ready." and a primary button
-  "Scan the browser's code" that opens the scan screen (plus Done → home). Without
-  `fromScan`: today's text.
+- Create's done step with `fromScan`: goes straight to the scan screen, which then
+  shows "Vault ready. Scan the browser's new code." above its usual text (Back →
+  home). Without `fromScan`: today's done step.
 - Empty start screen: "Scan a pairing code" shown for an empty list too, first.
 
 ## Left to the builder
