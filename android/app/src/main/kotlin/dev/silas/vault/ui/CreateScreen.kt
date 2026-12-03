@@ -71,7 +71,12 @@ fun CreateScreen(
     // while the key is shown and checked, Back (button and system) does nothing:
     // the vault becomes complete only after the check (confirmCreated); an
     // abandoned one is removed at the next start.
-    val back = if (step == CreateStep.Form || step is CreateStep.Done) onBack else null
+    // Hoisted so Back can wait: while "Connecting to the browser" runs, Back does nothing
+    // (the scan returns at once; it never races with leaving).
+    var continueFailure by remember { mutableStateOf<String?>(null) }
+    val done = step as? CreateStep.Done
+    val continuing = done != null && continueFailure == null && ScanToCreate.continuation(code, offer, done.created) != null
+    val back = if (step == CreateStep.Form || (done != null && !continuing)) onBack else null
     BackHandler(enabled = back == null) {}
     VaultScaffold("Create a vault", back) {
         when (val s = step) {
@@ -153,13 +158,12 @@ fun CreateScreen(
             is CreateStep.Done -> {
                 // Same code, same identity as created: pairing goes on without a second scan.
                 val next = remember(s) { ScanToCreate.continuation(code, offer, s.created) }
-                var failure by remember(s) { mutableStateOf<String?>(null) }
-                if (next != null && failure == null) {
+                if (next != null && continueFailure == null) {
                     Text("Vault created. Connecting to the browser…", style = MaterialTheme.typography.titleLarge)
-                    LaunchedEffect(s) { failure = onContinue(next) }
+                    LaunchedEffect(s) { continueFailure = onContinue(next) ?: "" }
                 } else {
                     Text("The vault is ready.", style = MaterialTheme.typography.titleLarge)
-                    failure?.let { ErrorText(it) }
+                    continueFailure?.takeIf { it.isNotEmpty() }?.let { ErrorText(it) }
                     Text("Scan a pairing code in the browser app to use it.")
                     Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
                 }
