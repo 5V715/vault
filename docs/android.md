@@ -10,6 +10,7 @@ It is sideloaded only (no Play Store) and needs no Google Play Services. Design:
 [`docs/superpowers/specs/2026-11-20-android-vault-design.md`](superpowers/specs/2026-11-20-android-vault-design.md).
 What a person has to check on a real phone, because the emulators in CI cannot:
 [`docs/android-manual-checklist.md`](android-manual-checklist.md).
+The launcher icon is an adaptive vector icon (phone outline with a keyhole, light on dark teal) with a monochrome layer for themed icons.
 
 > **Application id.** The app is `dev.silas.vault` (owner decision 2026-11-27). This id
 > is permanent once an APK is installed: Android updates an app only from an APK with
