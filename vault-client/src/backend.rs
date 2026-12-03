@@ -36,12 +36,43 @@ struct State {
     scanned: Vec<Vec<u8>>,
     /// The vault holds staged writes (from `put_if_absent`) not yet committed.
     staged_remote: bool,
+    /// A `flush_commit` is between taking the buffered writes and its end.
+    flushing: bool,
     dead: bool,
 }
 
 impl State {
     fn complete_for(&self, prefix: &[u8]) -> bool {
         self.clear_pending || self.scanned.iter().any(|s| prefix.starts_with(s))
+    }
+
+    /// Drop the clean cache entry at `key` (see [`RemoteBackend::evict`]).
+    fn evict(&mut self, key: &[u8]) {
+        // Dead: nothing cached. `clear_pending`: a missing key would read as absent.
+        // `staged_remote`: we cannot tell which clean entries are staged-only.
+        // `flushing`: the writes were taken from `dirty` but may not have reached
+        // the vault yet, so the cache is still their only record.
+        if self.dead
+            || self.clear_pending
+            || self.staged_remote
+            || self.flushing
+            || self.dirty.contains(key)
+        {
+            return;
+        }
+        // Dropping the entry wipes a value (`Zeroizing`).
+        if self.cache.remove(key).is_some() {
+            self.scanned.retain(|p| !key.starts_with(p));
+        }
+    }
+}
+
+/// Clears `State::flushing` when a flush ends, however it ends.
+struct FlushingGuard<'a>(&'a Inner);
+
+impl Drop for FlushingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.borrow_mut().flushing = false;
     }
 }
 
@@ -136,6 +167,16 @@ impl RemoteBackend {
             .or_insert(v.map(Zeroizing::new))
             .as_ref()
             .map(|v| v.to_vec()))
+    }
+
+    /// Drop the cached entry at `key` if it is clean (already sent and committed),
+    /// wiping its bytes. A later `get` asks the vault again. No-op if the entry is
+    /// dirty or absent, if a `Clear` or `put_if_absent` writes are still uncommitted
+    /// (the cache is then the only record of them), or if the session has ended.
+    /// Every fully scanned prefix of `key` loses its "complete" mark, so a later
+    /// `scan_prefix` asks the vault too.
+    pub fn evict(&self, key: &[u8]) {
+        self.inner.state.borrow_mut().evict(key);
     }
 
     /// Buffer a write of `v` at `k` (sent at [`Self::flush_commit`]).
@@ -278,8 +319,11 @@ impl RemoteBackend {
             if clear {
                 s.scanned.push(Vec::new());
             }
+            s.flushing = true;
             (batch, clear, std::mem::take(&mut s.staged_remote))
         };
+        // Cleared on every exit, including a dropped (cancelled) flush.
+        let _flushing = FlushingGuard(&self.inner);
         if batch.is_empty() && !clear && !staged {
             return Ok(());
         }
@@ -324,5 +368,22 @@ mod zeroize_tests {
         fn _wants(_: &BTreeMap<Vec<u8>, Option<Zeroizing<Vec<u8>>>>) {}
         let s = State::default();
         _wants(&s.cache);
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::*;
+
+    #[test]
+    fn evict_is_noop_while_clear_pending() {
+        // A clean entry while a Clear is buffered (a `get` that was in flight when
+        // `clear` ran can leave one): a missing key would read as absent.
+        let mut s = State::default();
+        s.cache
+            .insert(b"k".to_vec(), Some(Zeroizing::new(b"v".to_vec())));
+        s.clear_pending = true;
+        s.evict(b"k");
+        assert!(s.cache.contains_key(&b"k"[..]));
     }
 }
