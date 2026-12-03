@@ -159,6 +159,116 @@ fn clear_removes_everything_after_commit() {
 }
 
 #[test]
+fn evict_drops_clean_entry_and_next_get_asks_vault() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        a.put(b"k", b"v").await.unwrap();
+        a.flush_commit().await.unwrap();
+        assert_eq!(a.sizes(), (1, 0));
+        a.evict(b"k");
+        assert_eq!(a.sizes(), (0, 0), "clean entry dropped");
+        // Known-absent entries are clean too.
+        assert_eq!(a.get(b"nope").await.unwrap(), None);
+        assert_eq!(a.sizes(), (1, 0));
+        a.evict(b"nope");
+        assert_eq!(a.sizes(), (0, 0));
+        // The vault answers again, and the entry is cached again.
+        assert_eq!(a.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+        assert_eq!(a.sizes(), (1, 0));
+    });
+}
+
+#[test]
+fn evict_keeps_dirty_entry() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        a.put(b"k", b"v").await.unwrap();
+        a.delete(b"gone").await.unwrap();
+        a.evict(b"k");
+        a.evict(b"gone");
+        a.evict(b"never-seen");
+        assert_eq!(a.sizes(), (2, 2));
+        assert_eq!(a.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+        a.flush_commit().await.unwrap();
+        let b = open(&st, &sp).await.unwrap();
+        assert_eq!(b.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    });
+}
+
+#[test]
+fn evict_inside_scanned_prefix_forgets_completeness() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        a.put(b"p/a", b"1").await.unwrap();
+        a.put(b"q/a", b"2").await.unwrap();
+        a.flush_commit().await.unwrap();
+        drop(a);
+        let b = open(&st, &sp).await.unwrap();
+        assert_eq!(b.scan_prefix(b"p/").await.unwrap().len(), 1);
+        assert_eq!(b.scan_prefix(b"q/").await.unwrap().len(), 1);
+        b.evict(b"p/a");
+        assert_eq!(b.sizes(), (1, 0));
+        // "p/" lost its mark: the scan asks the vault and finds the entry again.
+        assert_eq!(
+            b.scan_prefix(b"p/").await.unwrap(),
+            vec![(b"p/a".to_vec(), b"1".to_vec())]
+        );
+        assert_eq!(b.sizes(), (2, 0));
+        // "q/" kept its mark: a key that is not in the cache reads as absent
+        // without asking the vault.
+        b.evict(b"p/a");
+        assert_eq!(b.get(b"q/zzz").await.unwrap(), None);
+        assert_eq!(b.sizes(), (1, 0), "answered from the mark, nothing cached");
+    });
+}
+
+#[test]
+fn evict_after_close_is_noop() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        a.put(b"k", b"v").await.unwrap();
+        a.flush_commit().await.unwrap();
+        a.discard();
+        a.evict(b"k");
+        assert!(!a.is_live());
+        assert_eq!(a.sizes(), (0, 0));
+        assert!(a.get(b"k").await.is_err());
+    });
+}
+
+#[test]
+fn evict_is_noop_for_staged_put_if_absent() {
+    let st = Stack::new();
+    let mut pool = LocalPool::new();
+    let sp = pool.spawner();
+    run(&mut pool, &st, async {
+        let a = open(&st, &sp).await.unwrap();
+        // Unknown to the cache: staged at the vault, cached clean, not committed.
+        assert!(a.put_if_absent(b"s", b"1").await.unwrap());
+        assert_eq!(a.sizes(), (1, 0));
+        a.evict(b"s");
+        assert_eq!(a.sizes(), (1, 0), "staged entry stays");
+        assert_eq!(a.get(b"s").await.unwrap(), Some(b"1".to_vec()));
+        a.flush_commit().await.unwrap();
+        a.evict(b"s");
+        assert_eq!(a.sizes(), (0, 0), "committed: evictable");
+        assert_eq!(a.get(b"s").await.unwrap(), Some(b"1".to_vec()));
+    });
+}
+
+#[test]
 fn a_failed_commit_kills_the_backend() {
     let st = Stack::new();
     let mut pool = LocalPool::new();

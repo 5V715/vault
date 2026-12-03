@@ -45,6 +45,21 @@ impl State {
     }
 }
 
+impl State {
+    /// Drop the clean cache entry at `key` (see [`RemoteBackend::evict`]).
+    fn evict(&mut self, key: &[u8]) {
+        // Dead: nothing cached. `clear_pending`: a missing key would read as absent.
+        // `staged_remote`: we cannot tell which clean entries are staged-only.
+        if self.dead || self.clear_pending || self.staged_remote || self.dirty.contains(key) {
+            return;
+        }
+        // Dropping the entry wipes a value (`Zeroizing`).
+        if self.cache.remove(key).is_some() {
+            self.scanned.retain(|p| !key.starts_with(p));
+        }
+    }
+}
+
 struct Inner {
     rpc: Rc<Rpc>,
     state: RefCell<State>,
@@ -136,6 +151,16 @@ impl RemoteBackend {
             .or_insert(v.map(Zeroizing::new))
             .as_ref()
             .map(|v| v.to_vec()))
+    }
+
+    /// Drop the cached entry at `key` if it is clean (already sent and committed),
+    /// wiping its bytes. A later `get` asks the vault again. No-op if the entry is
+    /// dirty or absent, if a `Clear` or `put_if_absent` writes are still uncommitted
+    /// (the cache is then the only record of them), or if the session has ended.
+    /// Every fully scanned prefix of `key` loses its "complete" mark, so a later
+    /// `scan_prefix` asks the vault too.
+    pub fn evict(&self, key: &[u8]) {
+        self.inner.state.borrow_mut().evict(key);
     }
 
     /// Buffer a write of `v` at `k` (sent at [`Self::flush_commit`]).
@@ -324,5 +349,22 @@ mod zeroize_tests {
         fn _wants(_: &BTreeMap<Vec<u8>, Option<Zeroizing<Vec<u8>>>>) {}
         let s = State::default();
         _wants(&s.cache);
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::*;
+
+    #[test]
+    fn evict_is_noop_while_clear_pending() {
+        // A clean entry while a Clear is buffered (a `get` that was in flight when
+        // `clear` ran can leave one): a missing key would read as absent.
+        let mut s = State::default();
+        s.cache
+            .insert(b"k".to_vec(), Some(Zeroizing::new(b"v".to_vec())));
+        s.clear_pending = true;
+        s.evict(b"k");
+        assert!(s.cache.contains_key(&b"k"[..]));
     }
 }
