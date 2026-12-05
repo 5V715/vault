@@ -15,7 +15,10 @@ source code in this repository (`5V715/vault`); the technical details are in
 - Your data lives **only in the encrypted container on your phone**, plus encrypted copies
   (replicas) on storage **you** configure.
 - The app talks over the network only to the **relay** that the web app's pairing code names
-  and to the **replicas** you add. Every connection uses TLS.
+  and to the **replicas** you add. Every connection uses TLS, except plain `http` to the
+  phone itself (loopback), which the app accepts for development.
+- On Android 17 and later, relays and replicas must be reachable at a **public address**;
+  the app does not ask for local-network access, so a LAN address times out.
 
 ## What the app stores, and where
 
@@ -24,6 +27,8 @@ All on your phone, in the app's private storage, excluded from every Android bac
 device transfer):
 
 - **Vault containers**, one per web app and origin: your data, encrypted. The container's
+  `header` file is **plaintext** and holds the vault's app id and origin and the
+  recovery-wrapped root key; everything else in it is encrypted. The container's
   root key is wrapped by a key in the Android Keystore that needs your fingerprint or screen
   lock; the key never leaves the phone.
 - **Per-vault sealed files** (sealed with a second Keystore key that needs no prompt but only
@@ -51,8 +56,10 @@ The app has the `INTERNET` permission and uses it for two things only:
    logs; this app does not control them.
 2. **Replicas.** If you add a replica (an S3-compatible bucket or a WebDAV folder), the app
    uploads and downloads the container's **encrypted** objects to it and signs in with the
-   credentials you gave. **The replica's operator can see**: your IP address, your
-   credentials (to authenticate you), the names, sizes and timing of the encrypted objects,
+   credentials you gave. **The replica's operator can see**: your IP address, your access
+   key id (S3; the secret key is not sent, requests are signed with it) or WebDAV user and
+   password, the names (`header`, `manifest`, `seg/<id>`, and `probe/<id>` capability
+   probes), sizes and timing of the objects,
    and the container's **plaintext header**, which includes the vault's **app id and origin**
    (for example `vault-todo` and `https://todo.example`) and the recovery-wrapped root key.
    It cannot read your data without the recovery key or the phone.
@@ -93,5 +100,7 @@ providers you choose have their own terms and logs.
 
 ## Changes and contact
 
-Changes are made in this file in the repository (`docs/privacy.md`); its history shows what
-changed. Questions: open an issue at <https://github.com/5V715/vault/issues>.
+Developer: Silas Schwarz (an individual; this is the name on the store listing). Changes are
+made in this file in the repository (`docs/privacy.md`, published at
+<https://github.com/5V715/vault/blob/main/docs/privacy.md>); its history shows what changed.
+Questions: <vault@silas.dev>, or open an issue at <https://github.com/5V715/vault/issues>.

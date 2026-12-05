@@ -6,8 +6,8 @@ name: release
 # owner signs the APK offline (scripts/sign-android-apk.sh adds it and its hash), reviews
 # SHA256SUMS, signs it offline (scripts/sign-release.sh) and only then publishes. For Google
 # Play the owner signs the unsigned AAB offline with the separate upload key
-# (scripts/sign-android-aab.sh, written next to the working directory, never uploaded to the
-# release) and uploads it in the Play Console by hand. This workflow never signs and never
+# (scripts/sign-android-aab.sh, written to the current directory, outside the clone, never
+# uploaded to the release) and uploads it in the Play Console by hand. This workflow never signs and never
 # publishes. The archive packaging is deterministic; the compiled binaries, the APK and the
 # AAB are not claimed to be reproducible.
 

@@ -128,7 +128,7 @@ Then add a replica (below): without one, losing the phone loses the vault.
    vault. **Deny** (or doing nothing for 60 s) refuses.
 3. If the app warns that the pairing mailbox was taken by someone else, approval is
    blocked: someone raced the browser to the relay. Scan a new code.
-4. The session runs: a notification "Vault sessions" with **Stop** stays while a browser
+4. The session runs: a notification ("Vault session running"; "Pairing a browser" before approval) with **Stop** stays while a browser
    is paired. On the lock screen it shows neither the app nor the origin.
 
 Leaving the app while the approval is pending (the Home button, another app) denies it.
@@ -183,9 +183,11 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
    browser after installing `ca.pem` in Android's settings), **Connect to vault**, scan,
    compare, approve, then **Codes match** in the page.
 
-On Android 17, a build that targets API 37 needs the local-network permission for this
-connection, which the app does not request: see "Android 17 local network protection" in
-[`docs/play-store.md`](play-store.md).
+**Android 17 or later:** this LAN showcase does not work there: apps that target API 37
+(this one does) need the local-network permission for LAN addresses and the app does not
+request it, so the connection times out. Use a phone with Android 16 or older, or the
+deployed relay below ([`docs/play-store.md`](play-store.md), "Android 17 local network
+protection").
 
 The vault is bound to the IP: if the computer's address changes, so does the origin,
 and the vault for the old one no longer pairs. Give the computer a DHCP reservation.
@@ -199,6 +201,11 @@ that certificate as it is (public roots). Create a vault for `vault-todo` and th
 deployed origin (for example `https://todo.example`), open the page anywhere, scan.
 
 ## Replication
+
+**Replicas and relays must have a public address.** On Android 17 or later a replica (or
+relay) on a LAN or other private address (192.168.x.x, 10.x.x.x, a `.local` name) times out;
+use a host reachable on the internet, such as a cloud bucket or a server with a public
+name.
 
 Each vault replicates to one or more targets: an **S3-compatible bucket** (endpoint,
 region, bucket, optional prefix, access key; path-style URLs for MinIO and most

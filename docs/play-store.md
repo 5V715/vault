@@ -48,17 +48,25 @@ Console shows. Anything marked "check" has to be confirmed there.
    stop and find out why before going on.
 5. **App content forms**, with the texts below: privacy policy URL, Data safety, foreground
    service declaration, content rating, target audience, and the other declarations the
-   Console lists. The privacy policy needs a public URL: host `docs/privacy.md` from the
-   repository (for example its rendered page on GitHub at the tagged commit; check that the
-   page is reachable without signing in) and enter that URL.
+   Console lists. The privacy policy URL is
+   `https://github.com/5V715/vault/blob/main/docs/privacy.md` (check that it is reachable
+   without signing in). The contact email for the store listing is `vault@silas.dev`. The
+   developer name on the listing is that of the personal account (Silas Schwarz) and
+   **must match** the name given in `docs/privacy.md`, "Changes and contact".
 6. **Developer verification for the sideload channel.** Register `dev.silas.vault` for
    distribution **outside** Play in the same Console account (Android developer
    verification), with the sideload certificate SHA-256
    `f953ed2864b991c8da5ed0ae93b85a0ae289beb5d9b04751b6914905c852935e`. Ownership of the
-   package name is proven by uploading **one APK signed with the sideload key**: use a
-   release's `vault-android-<version>.apk` (the output of `sign-android-apk.sh`, also on the
-   GitHub release). The private key stays on the offline machine; only the signed APK goes
-   to the Console. Google gets the public certificate, never the key. Check in the Console what exactly it asks for and by
+   package name is proven with **one APK signed with the sideload key** that carries a
+   Console-issued snippet in `assets/adi-registration.properties` (Google's procedure:
+   developer.android.com/developer-verification/guides/android-developer-console; Play Help
+   article 16761055). A release APK cannot serve as proof, because it has no such snippet.
+   Steps: copy the snippet from the Console; build a **throwaway APK** for `dev.silas.vault`
+   that contains that asset (unsigned or debug-signed is fine, the throwaway is never
+   installed or published); carry it to the offline machine and sign it there with the
+   sideload key (`apksigner sign`, as `sign-android-apk.sh` does); upload it in the
+   Console; never publish it. The private key stays on the offline machine; Google gets
+   the signed throwaway APK and thereby the public certificate, never the key. Check in the Console what exactly it asks for and by
    when; the steps are Google's and may change.
 
 ### Closed testing, then production (new personal account)
@@ -125,19 +133,24 @@ The session service (`dev.silas.vault.pairing.SessionService`, manifest
 - **Subtype / description:** "Encrypted storage session for a paired browser: while the user
   works in a web app paired with this phone, the vault serves that browser over a relay. The
   notification shows the app and origin and a Stop action that locks the vault."
-- **What the service does:** while a browser is paired, the service keeps the app's process
-  alive and the vault's session open: it answers the browser's read and write requests
-  (end-to-end encrypted through the relay) from the encrypted container on the phone. It is
-  started only after the user scanned the browser's pairing code and approved it with a
-  fingerprint or the screen-lock PIN.
+- **What the service does:** it starts when the user scans a browser's pairing code (the app
+  is in the foreground then) and shows the notification "Pairing a browser" while the user
+  compares the 6-digit code. Only after the user approves with a fingerprint or the
+  screen-lock PIN does it serve: it keeps the app's process alive and the vault's session
+  open and answers the browser's read and write requests (end-to-end encrypted through the
+  relay) from the encrypted container on the phone. If the user denies or does nothing for
+  60 seconds, the service stops without serving.
 - **Why a standard type does not fit:** the app is not media, location, data sync, a phone
   call or another listed type. The work is a user-visible, interactive storage session for
   another device's browser, and it must stay reachable while the screen is off or another
   app is in front. (Check the list of types in the Console form at submission time.)
 - **Why the user perceives it:** the user starts it by pairing and sees it all the time: an
-  ongoing notification "Vault sessions" (not dismissable while it runs) shows the app and
-  origin, and has a **Stop** action. On the lock screen only a generic title shows, not the
-  app or origin.
+  ongoing notification (titles "Pairing a browser", "Vault session running" or "N vault
+  sessions"; the notification channel is called "Vault sessions") shows the app and origin
+  and has a **Stop** action. On Android 14+ the user can swipe the notification away; the
+  service keeps running until Stop, the idle timeout or another end below (nothing in the
+  app stops it on dismissal). On the lock screen only the generic title "Vault session
+  running" shows, not the app or origin.
 - **How it ends:** Stop in the notification or in the app; the browser closing; the network
   dropping; the idle timeout (default 15 minutes without a browser request, 1 to 240
   minutes in Settings); the screen turning off (default on, can be switched off in
@@ -152,7 +165,8 @@ Demo video checklist (the Console asks for a link to a video, for example unlist
       the app.
 - [ ] Show the approval screen: app id, origin, relay host, the 6-digit code that matches
       the browser; approve with fingerprint or PIN.
-- [ ] Show the ongoing notification "Vault sessions" with the app and origin and the Stop
+- [ ] Show the ongoing notification ("Pairing a browser", then "Vault session running")
+      with the app and origin and the Stop
       action, and the foreground service running while using the web app (create or edit an
       item in it).
 - [ ] Turn the screen off and on: show that the session ends and the vault locks (default
@@ -177,10 +191,12 @@ networking, permissions or storage change):
   to the relay and the replicas the **user** configures; what leaves the phone for a
   replica is the container's ciphertext (plus its plaintext header with the vault's app id
   and origin label), and for the relay encrypted frames.
-- **Is all of the user data encrypted in transit?** Yes: TLS for every connection (cleartext
-  is off in release builds, `usesCleartextTraffic="false"`; plain `http` is accepted only for
-  loopback in the Rust code), and the relay traffic is additionally Noise-encrypted
-  end to end.
+- Context only (the Console does not ask the next two questions when collected and shared
+  are both No; they are here in case it does):
+- **Is all of the user data encrypted in transit?** Yes: TLS for every connection except
+  plain `http` to loopback (this device itself), which the Rust code accepts and the debug
+  build's network config allows (`usesCleartextTraffic="false"` in release builds), and the
+  relay traffic is additionally Noise-encrypted end to end.
 - **Can users ask for their data to be deleted?** The app keeps no data on a server of the
   developer. Users delete a vault in the app (Delete vault) or by uninstalling; replicas are
   on the user's own storage and are deleted there. No account to delete.
@@ -218,12 +234,15 @@ is for adults who run their own relay and replicas); owner to confirm the age gr
   service permissions. Explanations as in [`docs/android.md`](android.md), "Requirements".
 - **Government apps, news, COVID-19 apps:** no.
 
-## Android 17 local network protection (finding)
+## Android 17 local network protection (decision)
 
-**Question:** does the vault app reach private/LAN addresses, so that Android 17's local
-network permission (`ACCESS_LOCAL_NETWORK`) applies? **Finding: yes, it can, and nothing in
-the manifest handles it. No permission and no manifest change was made; adding it is the
-owner's decision.**
+**Decision (owner, 2026-12-05): public hosts only. The app does not request
+`ACCESS_LOCAL_NETWORK` and no manifest change is made.** On Android 17 and later (the app
+targets API 37), replicas and relays must be reachable at a **public address**; a LAN or
+other private address times out. This is documented for users in
+[`docs/android.md`](android.md) and [`docs/privacy.md`](privacy.md).
+
+Evidence behind it.
 
 What Android 17 does (developer.android.com, "Local network permission" and "Local network
 definition", read 2026-12-05): from Android 17 (API 37) local network protections are
@@ -243,13 +262,11 @@ What the app does (code):
 - **Replica URLs** (S3 endpoint, WebDAV URL) are user-typed. The only checks are https (plain
   http only for loopback), a host, no userinfo, no query or fragment
   (`android/core/src/main/kotlin/dev/silas/vault/core/ReplicationJobs.kt`, `ReplicaAddress`;
-  `vault-container/src/backend/http.rs`, `is_loopback_host`). **Nothing blocks a private
-  address.** A user with a NAS or Nextcloud at home reached by a name that carries a publicly
-  trusted certificate (for example a Let's Encrypt certificate for a name that resolves to
-  `192.168.x.y`) works today and would need the permission on Android 17.
+  `vault-container/src/backend/http.rs`, `is_loopback_host`). The code does not block a
+  private address, so such a replica can be entered, but on Android 17 it times out.
 - **The relay URL** comes from the browser's pairing QR code: https/wss to any host, plain
   http/ws only for loopback (`vault-proto/src/msg.rs`, `validate_relay_url`). A relay on the
-  LAN is possible in the same way; it is the case the LAN showcase uses.
+  LAN is entered the same way and times out the same way.
 - **Trust:** release builds trust only the bundled public roots in the Rust code and system
   CAs on the Android side, no user CAs (`android/app/src/release/kotlin/dev/silas/vault/DebugCa.kt`,
   `network_security_config.xml`). A LAN address with only a private CA (what
@@ -257,25 +274,20 @@ What the app does (code):
   release app fails on it with a certificate error. `scripts/lan-cert.sh` itself only creates
   certificates for an IPv4 address and runs on the computer; it does not connect anywhere.
 - **Loopback** (`http://127.0.0.1`, `localhost`) is accepted for replicas and the relay URL;
-  whether Android 17 counts loopback as local network is not stated in the docs read. It is
-  an edge case (a server on the phone itself).
+  whether Android 17 counts loopback as local network is not stated in the docs read.
 - No discovery code: the app does no mDNS/NSD, no multicast and opens no listening socket.
 
-What this means:
+Consequences:
 
-- Without the permission, on Android 17 with this app's target SDK, a replica or relay on a
-  private address times out. Public hosts (the deployed relay, a cloud bucket) are not
-  affected. The **debug** LAN showcase ([`docs/android.md`](android.md), "On your LAN") is
-  affected on Android 17 too, because debug builds have the same target SDK.
-- Adding `ACCESS_LOCAL_NETWORK` would change the permission list that
-  `android/ci/apk-assertions.sh` enforces, the Requirements table, the Data safety and
-  privacy text, and, per the design spec, probably a Play declaration for it (check the
-  Console). It is also a permission that fires a prompt the first time a LAN host is used,
-  and the hardened design currently asks for no such thing. **Options for the owner:** (a) add
-  `ACCESS_LOCAL_NETWORK` and handle the denied case in the UI (replication error "allow
-  local network access"); (b) leave it out and document that replicas and relays must be
-  reachable by a public address, which is today's de facto behaviour for most users; (c)
-  lower the target SDK (not an option: Play needs API 36+ now, and the app targets 37).
-- Not verified on a device: whether a hostname with a public certificate resolving to a
-  private address is blocked on Android 17. Test on an Android 17 device or emulator with a
-  LAN MinIO behind such a name before deciding.
+- Public hosts (the deployed relay, a cloud bucket, a home server with a public address) are
+  not affected.
+- The **debug** LAN showcase ([`docs/android.md`](android.md), "On your LAN") does not work
+  on Android 17 or later with the current debug build: it has the same target SDK and no
+  local-network permission, so the connection times out. Use an Android 16 or older phone
+  for it, or the deployed relay.
+- Not verified on an Android 17 device: whether a hostname with a public certificate that
+  resolves to a private address is blocked as well (the docs are silent). Treat it as
+  blocked.
+- Reversing the decision would mean adding `ACCESS_LOCAL_NETWORK`, updating
+  `android/ci/apk-assertions.sh`, the Requirements table, the privacy and Data safety
+  texts, and checking the Console for a declaration.
