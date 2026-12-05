@@ -6,7 +6,9 @@ while you use the web app, and replicates each vault to S3 or WebDAV. If the pho
 reachable, the web app does not work: there is no copy of your data anywhere else that
 the browser could use.
 
-It is sideloaded only (no Play Store) and needs no Google Play Services. Design:
+It is distributed on two channels, sideload (signed APK on GitHub, below) and Google Play
+([`docs/play-store.md`](play-store.md)), and needs no Google Play Services. What it stores
+and sends: [`docs/privacy.md`](privacy.md). Design:
 [`docs/superpowers/specs/2026-11-20-android-vault-design.md`](superpowers/specs/2026-11-20-android-vault-design.md).
 What a person has to check on a real phone, because the emulators in CI cannot:
 [`docs/android-manual-checklist.md`](android-manual-checklist.md).
@@ -181,6 +183,10 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
    browser after installing `ca.pem` in Android's settings), **Connect to vault**, scan,
    compare, approve, then **Codes match** in the page.
 
+On Android 17, a build that targets API 37 needs the local-network permission for this
+connection, which the app does not request: see "Android 17 local network protection" in
+[`docs/play-store.md`](play-store.md).
+
 The vault is bound to the IP: if the computer's address changes, so does the origin,
 and the vault for the old one no longer pairs. Give the computer a DHCP reservation.
 
@@ -317,9 +323,18 @@ is hidden: allow it.
 
 ## Releases (owner)
 
-The `release` workflow builds the unsigned APK for a tag; the owner signs it offline, then
-signs `SHA256SUMS`. The order matters: `SHA256SUMS` is signed **last**, so its signature
-covers the signed APK that is published, not only CI's unsigned one.
+The `release` workflow builds the unsigned APK and the unsigned App Bundle (AAB) for a tag.
+There are **two chains with two different keys**:
+
+- **Sideload:** the owner signs the APK offline with the sideload key, then signs
+  `SHA256SUMS` ("Every release" below). The order matters: `SHA256SUMS` is signed **last**,
+  so its signature covers the signed APK that is published, not only CI's unsigned one.
+- **Google Play:** the owner signs the AAB offline with a separate **upload key** and uploads
+  it in the Play Console by hand ("Google Play bundle (offline)" below). Google re-signs the
+  app with its own app signing key, so a Play install and a sideload install cannot update
+  each other. The one-time Play setup (closed test, developer verification of the sideload
+  certificate) and the texts the Console asks for are in
+  [`docs/play-store.md`](play-store.md).
 
 ### Versions
 
@@ -525,7 +540,11 @@ Then it signs a copy in a private temporary directory with
 is never on a command line or in the environment), requires one signer whose certificate
 SHA-256 equals `keys/play-upload-cert.sha256` and `jarsigner -verify -strict` with that
 certificate as the trust anchor, and only then writes `vault-android-1.2.3-play.aab` and
-prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing track).
+prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing track;
+[`docs/play-store.md`](play-store.md), "Every release"). The `-verify` step uses a throwaway
+truststore in the script's temporary directory with a **fixed password on the `keytool` and
+`jarsigner` command lines**; that is acceptable because it holds only the public upload
+certificate. The keystore password with the private key is never on a command line.
 `scripts/test/sign_android_aab_test.sh` tests it against the fake GitHub, with fake
 `jarsigner`/`keytool` and, in CI on Linux, the JDK's.
 

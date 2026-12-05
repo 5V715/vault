@@ -4,9 +4,12 @@ name: release
 # unsigned Android APK and App Bundle (AAB, for Google Play), and creates a DRAFT release
 # holding the archives, the APK, the AAB and SHA256SUMS. A draft is never installable: the
 # owner signs the APK offline (scripts/sign-android-apk.sh adds it and its hash), reviews
-# SHA256SUMS, signs it offline (scripts/sign-release.sh) and only then publishes. This workflow never signs
-# and never publishes. The archive packaging is deterministic; the compiled binaries
-# and the APK and AAB are not claimed to be reproducible.
+# SHA256SUMS, signs it offline (scripts/sign-release.sh) and only then publishes. For Google
+# Play the owner signs the unsigned AAB offline with the separate upload key
+# (scripts/sign-android-aab.sh, written next to the working directory, never uploaded to the
+# release) and uploads it in the Play Console by hand. This workflow never signs and never
+# publishes. The archive packaging is deterministic; the compiled binaries, the APK and the
+# AAB are not claimed to be reproducible.
 
 on:
   push:
@@ -230,5 +233,5 @@ jobs:
           pre=()
           if [[ "$TAG" == *-* ]]; then pre=(--prerelease); fi
           gh release create "$TAG" --draft "${pre[@]}" --verify-tag --title "$TAG" \
-            --notes "Draft. Not installable until the APK is signed (scripts/sign-android-apk.sh), SHA256SUMS is signed and the release is published (scripts/sign-release.sh)." \
+            --notes "Draft. Not installable until the APK is signed (scripts/sign-android-apk.sh), SHA256SUMS is signed and the release is published (scripts/sign-release.sh). The unsigned AAB is for Google Play only: sign it offline with the upload key (scripts/sign-android-aab.sh) and upload it in the Play Console; the signed AAB is not published here." \
             dist/*
