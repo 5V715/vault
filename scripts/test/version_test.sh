@@ -70,4 +70,42 @@ gradle="$(cd "$(dirname "$0")/../.." && pwd)/android/app/build.gradle.kts"
 name="$(sed -nE 's/^val appVersionName = "([^"]*)".*/\1/p' "$gradle")"
 expect 0 "checked-in versionName '$name' is valid" version_valid "$name"
 
+# The Gradle derivation uses the same pattern as this library (without the anchors:
+# Kotlin's matchEntire anchors it).
+kotlin_re="$(sed -nE 's/^ *"""(.*)""",?$/\1/p' "$gradle")"
+lib_re="${VERSION_RE#^}"
+lib_re="${lib_re%\$}"
+expect 0 "build.gradle.kts pattern equals VERSION_RE without anchors" test -n "$kotlin_re" -a "$kotlin_re" = "$lib_re"
+
+# Locale-independent: in glibc's en_US.UTF-8, for one, [0-9] also matches non-ASCII digits
+# (٠, ０, ¹, …). Under every other installed locale, and under an en_US.UTF-8 generated
+# here when localedef is available, non-ASCII digits are refused and ASCII ones accepted.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/vault-version-test.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+locales="$(locale -a 2> /dev/null | grep -viE '^(C|POSIX)$' | head -n 5 || true)"
+if command -v localedef > /dev/null 2>&1 && localedef -i en_US -f UTF-8 "$tmp/en_US.UTF-8" > /dev/null 2>&1; then
+  locales="$locales gen:en_US.UTF-8"
+fi
+[ -n "$locales" ] || locales="C.UTF-8"
+# Raw UTF-8 bytes (\u escapes would depend on this script's own locale): ٠.1.0 0.١.0 0.1.٢
+# 0.1.0-rc.٣ ０.1.0 1٠.0.0 0.1.0-rc.1١ १.0.0 ¹.0.0 ².0.0 １.0.0 ١.0.0
+non_ascii=$'\xd9\xa0.1.0 0.\xd9\xa1.0 0.1.\xd9\xa2 0.1.0-rc.\xd9\xa3 \xef\xbc\x90.1.0 1\xd9\xa0.0.0 0.1.0-rc.1\xd9\xa1 \xe0\xa5\xa7.0.0 \xc2\xb9.0.0 \xc2\xb2.0.0 \xef\xbc\x91.0.0 \xd9\xa1.0.0'
+in_locale() { # in_locale <locale> <command...>: run under <locale> (gen:<name>: the one generated here)
+  local loc="$1" locpath=""
+  shift
+  case "$loc" in gen:*) loc="${loc#gen:}"; locpath="$tmp" ;; esac
+  env ${locpath:+LOCPATH="$locpath"} LC_ALL="$loc" LC_COLLATE="$loc" LANG="$loc" "$@" 2> /dev/null
+}
+# shellcheck disable=SC2016 # expanded by the inner bash
+code_in_locale() { [ "$(in_locale "$1" "$BASH" -c '. "$1"; version_code 12.3.4-rc.5' _ "$lib")" = 12030405 ]; }
+for loc in $locales; do
+  for v in $non_ascii; do
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    expect 1 "locale $loc: valid refuses $(printf '%q' "$v") (sourced)" in_locale "$loc" "$BASH" -c '. "$1"; version_valid "$2"' _ "$lib" "$v"
+    expect 1 "locale $loc: valid refuses $(printf '%q' "$v") (executed)" in_locale "$loc" "$BASH" "$lib" valid "$v"
+  done
+  expect 0 "locale $loc: valid 0.1.0-rc.98 (executed)" in_locale "$loc" "$BASH" "$lib" valid 0.1.0-rc.98
+  expect 0 "locale $loc: code 12.3.4-rc.5 = 12030405" code_in_locale "$loc"
+done
+
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

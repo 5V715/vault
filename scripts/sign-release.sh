@@ -33,13 +33,20 @@ die() {
 [ $# = 2 ] || { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 tag="$1"
 key="$2"
+# The repository root, from this script's own path only: a bare name (bash found the script
+# in PATH, $0 has no directory) would resolve in the current directory, so it is refused;
+# CDPATH is ignored. scripts/lib/version.sh and check-key.sh are taken from this root.
+case "$0" in
+  */*) ;;
+  *) die "run this script by its path (e.g. scripts/sign-release.sh), not by bare name" ;;
+esac
+root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
-if [[ "$tag" != v* ]] || ! "$(dirname "$0")/lib/version.sh" valid "${tag#v}"; then
+if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
 fi
 version="${tag#v}"
 
-root="$(cd "$(dirname "$0")/.." && pwd -P)"
 "$root/scripts/check-key.sh" "$root" > /dev/null || exit 1
 
 # The key: a regular file (not a symlink) outside the repository.

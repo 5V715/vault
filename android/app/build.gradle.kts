@@ -10,10 +10,11 @@ val appVersionName = "0.1.0"
 // versionCode = MAJOR*1000000 + MINOR*10000 + PATCH*100 + N (N: the rc number 1-98 for
 // -rc.N, 99 for a final release). Same rule as scripts/lib/version.sh, which the
 // release workflow and both signing scripts apply to the tag; release-apk.sh checks the
-// APK's versionCode against it. A versionName outside the rule fails every build.
+// APK's versionCode against it. A versionName outside the rule fails every build. The
+// pattern is the library's VERSION_RE without the anchors, character for character.
 fun versionCodeOf(name: String): Int {
     val m = Regex(
-        """(0|[1-9][0-9]{0,2}|1[0-9]{3}|20[0-9]{2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-rc\.([1-9]|[1-8][0-9]|9[0-8]))?""",
+        """(0|[123456789][0123456789]{0,2}|1[0123456789]{3}|20[0123456789]{2})\.(0|[123456789][0123456789]?)\.(0|[123456789][0123456789]?)(-rc\.([123456789]|[12345678][0123456789]|9[012345678]))?""",
     ).matchEntire(name)
         ?: throw GradleException(
             "versionName '$name' is not MAJOR.MINOR.PATCH[-rc.N] (MAJOR 0-2099, MINOR and PATCH 0-99, N 1-98)",

@@ -16,7 +16,10 @@
 # Executed: scripts/lib/version.sh valid <version> | code <version> (usage errors: exit 2).
 # Works with bash 3.2 (macOS).
 
-VERSION_RE='^(0|[1-9][0-9]{0,2}|1[0-9]{3}|20[0-9]{2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-rc\.([1-9]|[1-8][0-9]|9[0-8]))?$'
+# Digits are listed, not ranges: in many locales (glibc's en_US.UTF-8, for one) [0-9]
+# also matches non-ASCII digits such as ٠, ０ or ¹. android/app/build.gradle.kts holds
+# the same pattern without the anchors (scripts/test/version_test.sh checks they agree).
+VERSION_RE='^(0|[123456789][0123456789]{0,2}|1[0123456789]{3}|20[0123456789]{2})\.(0|[123456789][0123456789]?)\.(0|[123456789][0123456789]?)(-rc\.([123456789]|[12345678][0123456789]|9[012345678]))?$'
 
 version_valid() {
   [ $# = 1 ] && [[ "$1" =~ $VERSION_RE ]]

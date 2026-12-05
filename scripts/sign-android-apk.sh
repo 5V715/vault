@@ -65,15 +65,22 @@ tag="$1"
 ks="$2"
 alias_args=() # empty-safe expansion below: macOS bash 3.2 treats an empty array as unset
 if [ $# = 3 ]; then alias_args=(--ks-key-alias "$3"); fi
+# The repository root, from this script's own path only: a bare name (bash found the script
+# in PATH, $0 has no directory) would resolve in the current directory, so it is refused;
+# CDPATH is ignored. scripts/lib/version.sh and check-key.sh are taken from this root.
+case "$0" in
+  */*) ;;
+  *) die "run this script by its path (e.g. scripts/sign-android-apk.sh), not by bare name" ;;
+esac
+root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
-if [[ "$tag" != v* ]] || ! "$(dirname "$0")/lib/version.sh" valid "${tag#v}"; then
+if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
 fi
 version="${tag#v}"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"
 
-root="$(cd "$(dirname "$0")/.." && pwd -P)"
 pin_file="$root/keys/android-cert.sha256"
 [ -f "$pin_file" ] || die "keys/android-cert.sha256 is missing"
 pin="$(tr -d ' \r\n' < "$pin_file")"

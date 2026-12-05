@@ -14,7 +14,7 @@
 
 - Signing keys only on the owner's offline machine: never in CI, the repository, logs or command-line arguments (passwords are prompted by the tools).
 - Upload key ≠ sideload key: `keys/play-upload-cert.sha256` must differ from `keys/android-cert.sha256`; the AAB script refuses otherwise.
-- Tag gate (every artifact): `^v(0|[1-9][0-9]*)\.([0-9]|[1-9][0-9])\.([0-9]|[1-9][0-9])(-rc\.([1-9]|[1-8][0-9]|9[0-8]))?$`.
+- Tag gate (every artifact): `v` + `scripts/lib/version.sh`'s `VERSION_RE`, i.e. `^v(0|[123456789][0123456789]{0,2}|1[0123456789]{3}|20[0123456789]{2})\.(0|[123456789][0123456789]?)\.(0|[123456789][0123456789]?)(-rc\.([123456789]|[12345678][0123456789]|9[012345678]))?$` (MAJOR 0–2099 keeps the versionCode under Play's maximum 2100000000; digits are listed, not ranges, so no locale can widen them; Kotlin uses the same pattern without anchors).
 - versionCode = MAJOR·1 000 000 + MINOR·10 000 + PATCH·100 + N, N = rc number (1–98) or 99 for a final. Examples: `0.1.0-rc.2` → 10002, `0.1.0` → 10099, `0.2.0` → 20099, `1.0.0` → 1000099.
 - Package `dev.silas.vault` on both channels; target API stays ≥ 36.
 - The signed AAB is never published on GitHub; the unsigned AAB is a draft asset listed in `SHA256SUMS`.

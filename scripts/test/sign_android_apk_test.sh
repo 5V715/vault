@@ -474,6 +474,38 @@ apk_refuses_keystore_inside_repo() {
   check "missing keystore: refused" failed
 }
 
+# The script finds scripts/lib/version.sh and its repository from its own path only: never
+# through the current directory (run by bare name, bash found it in PATH: $0 has no
+# directory) or CDPATH.
+apk_ignores_planted_scripts() {
+  local r f p d
+  r="$(repo planted)"; f="$(fake planted)"
+  p="$tmp/planted"
+  # Accept-everything stand-ins that leave a mark, where a lookup relative to the current
+  # directory or through CDPATH would find them.
+  for d in "$p/cwd/lib" "$p/scripts/lib" "$p/cdpath/repo/scripts/lib"; do
+    mkdir -p "$d"
+    printf '#!/bin/sh\ntouch "%s/used"\nexit 0\n' "$p" > "$d/version.sh"
+    cp "$d/version.sh" "$d/../check-key.sh"
+    chmod +x "$d/version.sh" "$d/../check-key.sh"
+  done
+  log="$p/gh.log"; : > "$log"
+  rc=0
+  out="$(cd "$p/cwd" && printf '%s\n' "$pass" | env PATH="$r/scripts:$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    "$BASH" sign-android-apk.sh v1.3.0-rc.0 "$tmp/offline/android.p12" 2>&1)" || rc=$?
+  check "run by bare name from a planted directory: fails" failed
+  check "run by bare name: the planted scripts never ran" test ! -e "$p/used"
+  check "run by bare name: talks to nothing" test ! -s "$log"
+  rm -f "$p/used"
+  # Relative path, CDPATH at a planted tree without keys/: the real root (and its pin) is
+  # used, so it gets as far as the (missing) keystore.
+  rc=0
+  out="$(cd "$p" && printf '%s\n' "$pass" | env CDPATH="$p/cdpath" PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    "$BASH" repo/scripts/sign-android-apk.sh "$tag" "$tmp/offline/missing.p12" 2>&1)" || rc=$?
+  check "relative path, CDPATH at a planted tree: uses the real root" says "no such keystore"
+  check "relative path, CDPATH: the planted scripts never ran" test ! -e "$p/used"
+}
+
 apk_validates_arguments() {
   local r f
   r="$(repo args)"; f="$(fake args)"
@@ -492,7 +524,7 @@ all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused ap
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
 apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
-apk_refuses_keystore_inside_repo apk_validates_arguments"
+apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do
