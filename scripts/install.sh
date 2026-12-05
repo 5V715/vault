@@ -30,7 +30,7 @@ ASSET_HOSTS="github.com objects.githubusercontent.com release-assets.githubuserc
 # The release trust root: must equal keys/allowed_signers (scripts/test/trust_root_test.sh
 # enforces it). Replace it only together with keys/release.pub and keys/allowed_signers.
 # BEGIN VAULT RELEASE ALLOWED SIGNERS
-embedded_signers='PLACEHOLDER — owner must replace'
+embedded_signers='release@vault namespaces="vault-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlnwHHkC3+jUnGT0LqqVjyWJ1s0QyO5rZ6X85PgzDQ6'
 # END VAULT RELEASE ALLOWED SIGNERS
 
 die() {
