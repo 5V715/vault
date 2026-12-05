@@ -28,8 +28,8 @@ which never leaves the offline machine. The two channels are deliberately separa
   generates and holds the Play app signing key (Play's default for new apps); Google only
   ever sees the upload key's **certificate**.
 - No Play API credential anywhere (owner: manual upload for now).
-- No change to the sideload chain (APK, `sign-android-apk.sh`, `sign-release.sh`) beyond
-  sharing helpers and the versionCode rule.
+- No change to the sideload chain's trust (APK key, signatures, checks) — only the expected
+  file lists (the unsigned AAB joins `SHA256SUMS`), the tag gate and the versionCode rule.
 - Not merging the channels: a Play install and a sideload install cannot update each other
   (different certificates). Documented, not engineered around.
 
@@ -102,6 +102,20 @@ derived value is higher, so updates over it still work.
 - Android 17 local network protection: does any vault path (LAN replicas, a LAN relay) reach
   private addresses? If so, the app needs the declared permission and a Play declaration.
 - `bundletool` and `jarsigner` availability offline (pinned bundletool JAR with SHA-256).
+
+## Builder-check calls (Claude's; owner can override)
+
+- **Tag gate tightened for every artifact** (`release.yml` `check-key`, `sign-release.sh`,
+  `sign-android-apk.sh`, the new script): `vX.Y.Z` or `vX.Y.Z-rc.N` with MINOR and PATCH
+  0–99 and N 1–98; anything else (`-beta.1`, `-rc.0`, `0.1.100`) is refused before anything
+  is built. `build.gradle.kts` fails a release build whose versionName doesn't fit, but dev
+  builds (`ci.yml`) keep working with the checked-in versionName.
+- **rc tags go to a Play testing track** (closed or internal, see `docs/play-store.md`); finals
+  go to production once Play allows it.
+- **Expected-file lists** in `sign-release.sh` and `sign-android-apk.sh` (and their tests) gain
+  `vault-android-<version>-unsigned.aab`.
+- **AAB signing is independent of publishing**: `sign-android-aab.sh` works on a draft or a
+  published release and never modifies it.
 
 ## Left to the builder
 CI job wiring details, test structure (fake gh / fake jarsigner like the APK script tests).
