@@ -285,6 +285,11 @@ jobs:
         run: /bin/bash scripts/test/sign_release_test.sh
       - name: sign-android-apk.sh tests (fake apksigner; the real one runs in android-release-apk.yml)
         run: /bin/bash scripts/test/sign_android_apk_test.sh
+      - name: sign-android-aab.sh tests (fake jarsigner and keytool)
+        run: /bin/bash scripts/test/sign_android_aab_test.sh
+      - name: sign-android-aab.sh tests (the JDK's jarsigner and keytool)
+        if: runner.os == 'Linux'
+        run: VAULT_TEST_REAL_JARSIGNER=1 /bin/bash scripts/test/sign_android_aab_test.sh
       # scripts/showcase.sh (macOS runs it under its stock bash 3.2) against stub tools.
       - name: showcase.sh tests
         run: /bin/bash scripts/test/showcase_test.sh

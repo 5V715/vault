@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Test-only stand-in for the JDK's keytool (scripts/test/sign_android_aab_test.sh), for
+the JARs the fake jarsigner (same directory) signs.
+
+-printcert -jarfile JAR
+    the report keytool prints: one "Signer #n:" block per fake signature, with the
+    certificate's "SHA256:" fingerprint (upper-case hex, colon-separated).
+-printcert -rfc -jarfile JAR
+    the same, each certificate as a PEM-style block.
+-importcert -noprompt -keystore K -storetype PKCS12 -storepass P -alias A -file F
+    writes K holding F's certificate.
+"""
+import re
+import sys
+import zipfile
+
+BLOCK = re.compile(r"^META-INF/[^/]+\.(RSA|DSA|EC)$", re.IGNORECASE)
+
+
+def certs(jar):
+    with zipfile.ZipFile(jar) as z:
+        return [z.read(n).decode().split()[1] for n in z.namelist() if BLOCK.match(n)]
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:2] == ["-printcert", "-jarfile"] and len(a) == 3:
+        for i, c in enumerate(certs(a[2]), 1):
+            fp = ":".join(c[j:j + 2] for j in range(0, 64, 2)).upper()
+            print(f"Signer #{i}:\n\nCertificate #1:\nOwner: CN=fake\nIssuer: CN=fake\n"
+                  f"Certificate fingerprints:\n\t SHA1: 00:11\n\t SHA256: {fp}\n"
+                  "Signature algorithm name: SHA384withRSA\n")
+        return
+    if a[:3] == ["-printcert", "-rfc", "-jarfile"] and len(a) == 4:
+        for i, c in enumerate(certs(a[3]), 1):
+            print(f"Signer #{i}:\n\nCertificate #1:\n-----BEGIN CERTIFICATE-----\nFAKE-CERT {c}\n-----END CERTIFICATE-----\n")
+        return
+    if (a[:2] == ["-importcert", "-noprompt"] and len(a) == 12
+            and a[2::2] == ["-keystore", "-storetype", "-storepass", "-alias", "-file"] and a[5] == "PKCS12"):
+        with open(a[11], encoding="utf-8") as f:
+            pem = f.read()
+        m = re.findall(r"^FAKE-CERT [0-9a-f]{64}$", pem, re.MULTILINE)
+        if len(m) != 1:
+            sys.exit("keytool error: java.lang.Exception: Input not an X.509 certificate")
+        with open(a[3], "w", encoding="utf-8") as f:
+            f.write(m[0] + "\n")
+        print("Certificate was added to keystore")
+        return
+    sys.exit(f"fake keytool: unsupported arguments: {a}")
+
+
+if __name__ == "__main__":
+    main()

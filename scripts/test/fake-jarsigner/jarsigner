@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Test-only stand-in for the JDK's jarsigner (scripts/test/sign_android_aab_test.sh).
+
+The "certificate" of a fake keystore is the SHA-256 of the keystore file's bytes (as in
+scripts/test/fake-apksigner); a fake certificate file holds "FAKE-CERT <that hex>".
+
+-keystore KS -sigalg SHA256withRSA -digestalg SHA-256 JAR ALIAS
+    asks for the keystore password (reads one line from stdin, as jarsigner does without
+    a console), then adds META-INF/MANIFEST.MF, META-INF/<ALIAS>.SF and
+    META-INF/<ALIAS>.RSA (the certificate) to JAR in place. Any other flag (a password
+    on the command line, another algorithm) is refused.
+-verify -strict -keystore TRUST -storepass P JAR
+    prints "jar verified." if JAR carries exactly one fake signature whose certificate
+    TRUST (written by the fake keytool -importcert) holds; "jar is unsigned." (exit 0,
+    as the real one) if it carries none.
+
+Environment: VAULT_FAKE_JARSIGNER_LOG: every invocation is appended (tab-joined).
+"""
+import hashlib
+import os
+import re
+import sys
+import zipfile
+
+SIG = re.compile(r"^META-INF/[^/]+\.(RSA|DSA|EC|SF)$", re.IGNORECASE)
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def main():
+    argv = sys.argv[1:]
+    log = os.environ.get("VAULT_FAKE_JARSIGNER_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("\t".join(argv) + "\n")
+    if argv[:2] == ["-verify", "-strict"]:
+        if len(argv) != 7 or argv[2] != "-keystore" or argv[4] != "-storepass":
+            die(f"fake jarsigner: unsupported verify arguments: {argv}")
+        with open(argv[3], encoding="utf-8") as f:
+            trusted = f.read().split()
+        with zipfile.ZipFile(argv[6]) as z:
+            blocks = [n for n in z.namelist() if n.upper().endswith(".RSA") and SIG.match(n)]
+            if not blocks:
+                print("\njar is unsigned.")
+                return
+            if len(blocks) != 1:
+                die("jar verified, with signer errors.\nError: more than one signer (fake)", 4)
+            cert = z.read(blocks[0]).decode().split()
+        if cert != trusted:
+            print("\njar verified, with signer errors.\n\nError:\nThis jar contains entries whose certificate chain is invalid.")
+            sys.exit(4)
+        print("\njar verified.")
+        return
+    want = ["-keystore", None, "-sigalg", "SHA256withRSA", "-digestalg", "SHA-256"]
+    if len(argv) != 8 or any(w is not None and a != w for a, w in zip(argv, want)):
+        die(f"fake jarsigner: unsupported sign arguments: {argv}")
+    ks, jar, alias = argv[1], argv[6], argv[7]
+    print("Enter Passphrase for keystore: ", end="", flush=True)
+    sys.stdin.readline()
+    print()
+    with open(ks, "rb") as f:
+        cert = hashlib.sha256(f.read()).hexdigest()
+    base = re.sub(r"[^A-Z0-9_-]", "_", alias.upper())[:8]
+    with zipfile.ZipFile(jar, "a") as z:
+        if any(SIG.match(n) for n in z.namelist()):
+            die("fake jarsigner: input already signed")
+        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: fake\n")
+        z.writestr(f"META-INF/{base}.SF", "Signature-Version: 1.0\n")
+        z.writestr(f"META-INF/{base}.RSA", f"FAKE-CERT {cert}\n")
+    print("jar signed.")
+
+
+if __name__ == "__main__":
+    main()

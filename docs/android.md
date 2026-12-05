@@ -380,6 +380,30 @@ derived one.
       APK on a test phone;
    4. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
       stays (the ruleset blocks deletions); it is a pre-release and is never published.
+6. For Google Play: create the **upload key** offline, on the signing machine, in its own
+   keystore, with a strong password, and back it up. It is a different key from the
+   sideload key of step 3 (the scripts refuse the same certificate): Play re-signs the
+   app with its own app signing key, and the upload key only proves to Play that a bundle
+   comes from you. Losing it is recoverable (Play support can register a new upload
+   key), but keep it as safe as the sideload keystore:
+
+   ```sh
+   keytool -genkeypair -keystore /media/offline/vault-play-upload.p12 -storetype PKCS12 \
+     -alias vault-play-upload -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=vault play upload"
+   ```
+
+   Commit the upload certificate's SHA-256, lower-case hex, one line (on macOS use
+   `shasum -a 256` for `sha256sum`):
+
+   ```sh
+   keytool -exportcert -keystore /media/offline/vault-play-upload.p12 -alias vault-play-upload | sha256sum | cut -d' ' -f1 > keys/play-upload-cert.sha256
+   ```
+
+   It must differ from `keys/android-cert.sha256`. Until the file holds a real value,
+   `scripts/sign-android-aab.sh` refuses to sign. The first bundle you upload to the Play
+   Console registers this certificate as the app's upload certificate; check that the
+   upload key certificate SHA-256 the Console then shows (App integrity, app signing)
+   equals the file.
 
 ### Every release
 
@@ -466,7 +490,46 @@ If step 3 fails while uploading, it says what is on the draft:
   then `gh release delete-asset v1.2.3 vault-android-1.2.3.apk --yes --repo 5V715/vault`,
   then run step 3 again.
 
-Both scripts are tested against a fake GitHub (`scripts/test/sign_android_apk_test.sh`,
+### Google Play bundle (offline)
+
+The `release` workflow also puts an unsigned App Bundle on the release,
+`vault-android-1.2.3-unsigned.aab`, listed in `SHA256SUMS` and attested like the APK. The
+owner signs it offline with the upload key (see "Before the first release", step 6) and
+uploads it to the Play Console by hand. This works on the draft or on the published
+release and changes neither: the script uploads nothing. It needs `gh` (logged in),
+`unzip` and a JDK (`java`, `jarsigner`, `keytool`; set `JAVA`, `JARSIGNER`, `KEYTOOL` if
+they are not on `PATH`). Run it from your own clone, which holds your tag, but from a
+current directory **outside** the clone: the signed bundle is written there.
+
+```sh
+cd /media/offline/play
+~/src/vault/scripts/sign-android-aab.sh v1.2.3 /media/offline/vault-play-upload.p12 [alias]
+```
+
+`--bundle` and `--trusted-root` work as for `sign-android-apk.sh` (download the bundle for
+`vault-android-1.2.3-unsigned.aab`). Before signing anything it:
+- checks `keys/play-upload-cert.sha256` is set and differs from `keys/android-cert.sha256`,
+  that the keystore and the current directory are outside the clone, and that
+  `vault-android-1.2.3-play.aab` does not exist there yet;
+- takes the commit from your local tag, requires the remote tag to name it, checks the
+  bundle against `SHA256SUMS` and verifies its attestation exactly as the APK script does
+  (`--cert-identity …/release.yml@refs/tags/v1.2.3`, `--source-digest <commit>`,
+  `--deny-self-hosted-runners`);
+- runs the pinned bundletool (`android/ci/bundletool.sha256`; downloaded from its GitHub
+  release, or `BUNDLETOOL_JAR=<path>`; either way it refuses a JAR whose SHA-256 differs)
+  `dump manifest`: package `dev.silas.vault`, versionName `1.2.3` and the derived
+  versionCode (see "Versions"), and refuses a bundle that is already signed.
+
+Then it signs a copy in a private temporary directory with
+`jarsigner -sigalg SHA256withRSA -digestalg SHA-256` (jarsigner asks for the password; it
+is never on a command line or in the environment), requires one signer whose certificate
+SHA-256 equals `keys/play-upload-cert.sha256` and `jarsigner -verify -strict` with that
+certificate as the trust anchor, and only then writes `vault-android-1.2.3-play.aab` and
+prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing track).
+`scripts/test/sign_android_aab_test.sh` tests it against the fake GitHub, with fake
+`jarsigner`/`keytool` and, in CI on Linux, the JDK's.
+
+`sign-android-apk.sh` and `sign-release.sh` are tested against a fake GitHub (`scripts/test/sign_android_apk_test.sh`,
 `scripts/test/sign_release_test.sh`); CI also runs the signing procedure with the real
 `apksigner`, `aapt2` and `zipalign` on each built APK, with a throwaway keystore (the
 attestation check there runs against the fake GitHub: real attestations exist only for
