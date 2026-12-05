@@ -236,8 +236,8 @@ is for adults who run their own relay and replicas); owner to confirm the age gr
 
 ## Android 17 local network protection (decision)
 
-**Decision (owner, 2026-12-05): public hosts only. The app does not request
-`ACCESS_LOCAL_NETWORK` and no manifest change is made.** On Android 17 and later (the app
+**Decision (owner, 2026-12-05): public hosts only. The release app does not request
+`ACCESS_LOCAL_NETWORK` and its manifest is unchanged (debug builds only: below).** On Android 17 and later (the app
 targets API 37), replicas and relays must be reachable at a **public address**; a LAN or
 other private address times out. This is documented for users in
 [`docs/android.md`](android.md) and [`docs/privacy.md`](privacy.md).
@@ -281,10 +281,11 @@ Consequences:
 
 - Public hosts (the deployed relay, a cloud bucket, a home server with a public address) are
   not affected.
-- The **debug** LAN showcase ([`docs/android.md`](android.md), "On your LAN") does not work
-  on Android 17 or later with the current debug build: it has the same target SDK and no
-  local-network permission, so the connection times out. Use an Android 16 or older phone
-  for it, or the deployed relay.
+- The **debug** LAN showcase ([`docs/android.md`](android.md), "On your LAN") works on
+  Android 17 or later: the debug build alone declares `ACCESS_LOCAL_NETWORK` (`src/debug`
+  manifest) and asks for it at start, with a visible notice if it is denied. Release builds
+  stay as decided; `android/ci/apk-assertions.sh` rejects the permission in a release APK
+  and requires it in the debug APK.
 - Not verified on an Android 17 device: whether a hostname with a public certificate that
   resolves to a private address is blocked as well (the docs are silent). Treat it as
   blocked.

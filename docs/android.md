@@ -183,11 +183,12 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
    browser after installing `ca.pem` in Android's settings), **Connect to vault**, scan,
    compare, approve, then **Codes match** in the page.
 
-**Android 17 or later:** this LAN showcase does not work there: apps that target API 37
-(this one does) need the local-network permission for LAN addresses and the app does not
-request it, so the connection times out. Use a phone with Android 16 or older, or the
-deployed relay below ([`docs/play-store.md`](play-store.md), "Android 17 local network
-protection").
+**Android 17 or later:** apps that target API 37 (this one does) need the runtime
+permission `ACCESS_LOCAL_NETWORK` (group Nearby devices) for LAN addresses. The **debug**
+build declares it and asks once when the vault list first shows; allow it. If you deny it,
+the list shows "Local network access is off" with **Ask again** and **Open settings**, and a
+LAN relay or replica would only time out. Release builds do not have the permission
+([`docs/play-store.md`](play-store.md), "Android 17 local network protection").
 
 The vault is bound to the IP: if the computer's address changes, so does the origin,
 and the vault for the old one no longer pairs. Give the computer a DHCP reservation.
@@ -203,9 +204,10 @@ deployed origin (for example `https://todo.example`), open the page anywhere, sc
 ## Replication
 
 **Replicas and relays must have a public address.** On Android 17 or later a replica (or
-relay) on a LAN or other private address (192.168.x.x, 10.x.x.x, a `.local` name) times out;
-use a host reachable on the internet, such as a cloud bucket or a server with a public
-name.
+relay) on a LAN or other private address (192.168.x.x, 10.x.x.x, a `.local` name) times out
+in a release build; use a host reachable on the internet, such as a cloud bucket or a server
+with a public name. Debug builds ask for local network access on Android 17 or later (see
+"On your LAN") and can reach such addresses once it is allowed.
 
 Each vault replicates to one or more targets: an **S3-compatible bucket** (endpoint,
 region, bucket, optional prefix, access key; path-style URLs for MinIO and most

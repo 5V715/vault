@@ -58,6 +58,8 @@ for apk in "$release" "$debug"; do
     manifest_permissions /tmp/manifest.txt
     assert_release_permissions /tmp/manifest.txt "$apk"
     assert_application_id /tmp/manifest.txt "$apk"
+  else
+    assert_debug_declares_local_network /tmp/manifest.txt "$apk"
   fi
 done
 

@@ -33,9 +33,14 @@ expect_fail assert_only_launcher_exported nsc-debug-good.txt 'no components'
 expect_pass assert_release_permissions manifest-good.txt
 expect_fail assert_release_permissions manifest-extra-permission.txt 'not allowed: android.permission.READ_CONTACTS'
 expect_fail assert_release_permissions manifest-extra-permission-sdk23.txt 'not allowed: android.permission.ACCESS_FINE_LOCATION'
+expect_fail assert_release_permissions manifest-extra-local-network.txt 'not allowed: android.permission.ACCESS_LOCAL_NETWORK'
 expect_fail assert_release_permissions manifest-missing-permission.txt 'missing: android.permission.CAMERA'
 expect_fail assert_release_permissions manifest-extra-declared.txt '[(]declares[)].*not allowed: dev.silas.vault.EVIL'
 expect_fail assert_release_permissions nsc-debug-good.txt 'no package attribute'
+
+expect_pass assert_debug_declares_local_network manifest-extra-local-network.txt
+expect_fail assert_debug_declares_local_network manifest-good.txt 'does not declare android.permission.ACCESS_LOCAL_NETWORK'
+expect_fail assert_debug_declares_local_network nsc-debug-good.txt 'no package attribute'
 
 expect_pass assert_application_id manifest-good.txt
 expect_fail assert_application_id manifest-wrong-id.txt "application id is 'dev.vault.android', not dev.silas.vault"
@@ -61,6 +66,7 @@ expect_pass assert_dex_lacks_debug_only_code dex-release.bin
 expect_fail assert_dex_lacks_debug_only_code dex-debug.bin "contains debug-only code \\('Import a CA certificate'\\)"
 expect_fail assert_dex_lacks_debug_only_code dex-release-ca-file.bin "contains debug-only code \\('debug-extra-ca.sealed'\\)"
 expect_fail assert_dex_lacks_debug_only_code dex-release-hook.bin "contains debug-only code \\('replacePairingForTest'\\)"
+expect_fail assert_dex_lacks_debug_only_code dex-release-lnp.bin "contains debug-only code \\('Local network access is off'\\)"
 expect_fail assert_dex_lacks_debug_only_code empty.bin 'no dex content'
 
 if [ "$errors" -ne 0 ]; then

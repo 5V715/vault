@@ -101,12 +101,12 @@ assert_debug_nsc_loopback_only() {
   fi
 }
 
-# Debug-only code (src/debug: the "import CA" setting and the instrumented
-# tests' coordinator and replicator hooks) is in the debug dex files and absent from release.
+# Debug-only code (src/debug: the "import CA" setting, the local network notice and the
+# instrumented tests' coordinator and replicator hooks) is in the debug dex files and absent from release.
 # Each marker is a string that only that code holds: the CA setting's label and
-# its sealed file name, and the hook's function name. The dump is the APK's
+# its sealed file name, the local network notice's title, and the hook's function name. The dump is the APK's
 # classes*.dex concatenated (`unzip -p <apk> 'classes*.dex'`).
-DEBUG_ONLY_MARKERS=('Import a CA certificate' 'debug-extra-ca.sealed' 'replacePairingForTest' 'replaceReplicatorForTest')
+DEBUG_ONLY_MARKERS=('Import a CA certificate' 'debug-extra-ca.sealed' 'Local network access is off' 'replacePairingForTest' 'replaceReplicatorForTest')
 assert_dex_has_debug_only_code() {
   local dump=$1 label=$2 m
   [ -s "$dump" ] || fail "$label: no dex content to inspect"
@@ -173,6 +173,17 @@ assert_release_permissions() {
       fail "$label: permissions ($kind) differ from the allowlist in apk-assertions.sh; not allowed: $(comm -13 <(echo "$want") <(echo "$got") | tr '\n' ' ')missing: $(comm -23 <(echo "$want") <(echo "$got") | tr '\n' ' ')(all: $(echo "$got" | tr '\n' ' '))"
     fi
   done
+}
+
+# The debug APK declares the Android 17 local network permission (src/debug manifest:
+# LAN showcase, LAN relay or replica); the release APK must not, which
+# assert_release_permissions enforces through its exact list.
+assert_debug_declares_local_network() {
+  local dump=$1 label=$2 lines
+  lines="$(manifest_permissions "$dump")"
+  grep -q '^package ' <<<"$lines" || fail "$label: no package attribute in the manifest dump (aapt2 output format changed?)"
+  grep -qx 'uses android.permission.ACCESS_LOCAL_NETWORK' <<<"$lines" ||
+    fail "$label: the debug APK does not declare android.permission.ACCESS_LOCAL_NETWORK"
 }
 
 # The permanent application id (owner decision 2026-11-27): an APK with another id is
