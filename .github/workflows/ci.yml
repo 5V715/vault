@@ -274,11 +274,13 @@ jobs:
         run: |
           set -euxo pipefail
           shellcheck --version
-          shellcheck scripts/*.sh scripts/test/*.sh scripts/test/fake-gh/gh
+          shellcheck scripts/*.sh scripts/lib/*.sh scripts/test/*.sh scripts/test/fake-gh/gh
       - name: trust root files agree
         run: /bin/bash scripts/test/trust_root_test.sh
       - name: install.sh tests
         run: /bin/bash scripts/test/install_test.sh
+      - name: version rule (tag gate, Android versionCode) tests
+        run: /bin/bash scripts/test/version_test.sh
       - name: sign-release.sh tests
         run: /bin/bash scripts/test/sign_release_test.sh
       - name: sign-android-apk.sh tests (fake apksigner; the real one runs in android-release-apk.yml)

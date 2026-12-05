@@ -68,7 +68,8 @@ other_pin="$(keystore "$tmp/offline/other.p12")" || exit 1
 git_t() { git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false -c gpg.ssh.program=ssh-keygen "$@"; }
 repo() {
   local r="$tmp/$1/repo"
-  mkdir -p "$r/scripts" "$r/keys"
+  mkdir -p "$r/scripts/lib" "$r/keys"
+  cp "$scripts/lib/version.sh" "$r/scripts/lib/"
   cp "$scripts/sign-android-apk.sh" "$scripts/sign-release.sh" "$scripts/check-key.sh" "$r/scripts/"
   printf '%s\n' "$line" > "$r/keys/allowed_signers"
   cat "$tmp/offline/release.pub" > "$r/keys/release.pub"
@@ -478,6 +479,10 @@ apk_validates_arguments() {
   r="$(repo args)"; f="$(fake args)"
   sign_apk args "$r" "$f" "1.3.0" "$tmp/offline/android.p12"
   check "tag without v: refused" says "invalid tag"
+  # Outside the version rule (scripts/lib/version.sh): refused before anything else.
+  sign_apk args "$r" "$f" "v1.3.0-rc.0" "$tmp/offline/android.p12"
+  check "tag v1.3.0-rc.0: refused" says "invalid tag"
+  check "tag v1.3.0-rc.0: talks to nothing" test ! -s "$log"
   sign_apk args "$r" "$f" "$tag"
   check "no keystore: usage" failed
   check "no keystore: talks to nothing" test ! -s "$log"

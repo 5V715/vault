@@ -36,7 +36,8 @@ line="release@vault namespaces=\"vault-release\" $(awk '{print $1 " " $2}' "$tmp
 # repo <name> [signers-line pub-line]: a copy of the scripts with the given trust root.
 repo() {
   local r="$tmp/$1/repo"
-  mkdir -p "$r/scripts" "$r/keys"
+  mkdir -p "$r/scripts/lib" "$r/keys"
+  cp "$scripts/lib/version.sh" "$r/scripts/lib/"
   cp "$scripts/sign-release.sh" "$scripts/check-key.sh" "$r/scripts/"
   printf '%s\n' "${2:-$line}" > "$r/keys/allowed_signers"
   printf '%s\n' "${3:-$(cat "$tmp/offline/release.pub")}" > "$r/keys/release.pub"
@@ -295,6 +296,10 @@ sign_validates_arguments() {
   r="$(repo args)"; f="$(fake args)"
   run args "$r" "$f" y "1.3.0" "$tmp/offline/release"
   check "tag without v: refused" says "invalid tag"
+  # Outside the version rule (scripts/lib/version.sh): refused before anything else.
+  run args "$r" "$f" y "v1.3.0-beta.1" "$tmp/offline/release"
+  check "tag v1.3.0-beta.1: refused" says "invalid tag"
+  check "tag v1.3.0-beta.1: talks to nothing" test ! -s "$log"
   run args "$r" "$f" y "$tag"
   check "no key: usage" failed
   check "no key: talks to nothing" test ! -s "$log"

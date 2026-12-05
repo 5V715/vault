@@ -37,7 +37,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-suffix]"; exit 1; }
+          # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH
+          # 0-99, N 1-98; it also gives the Android versionCode. Nothing is built otherwise.
+          if [[ "$TAG" != v* ]] || ! scripts/lib/version.sh valid "${TAG#v}"; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N (MINOR, PATCH 0-99; N 1-98; see scripts/lib/version.sh)"
+            exit 1
+          fi
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: release key is not the placeholder
         run: scripts/check-key.sh

@@ -37,7 +37,6 @@
 set -euo pipefail
 
 REPO=5V715/vault
-TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
 die() {
   echo "sign-android-apk.sh: error: $*" >&2
@@ -66,7 +65,10 @@ tag="$1"
 ks="$2"
 alias_args=() # empty-safe expansion below: macOS bash 3.2 treats an empty array as unset
 if [ $# = 3 ]; then alias_args=(--ks-key-alias "$3"); fi
-[[ "$tag" =~ $TAG_RE ]] || die "invalid tag '$tag' (expected vX.Y.Z)"
+# The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
+if [[ "$tag" != v* ]] || ! "$(dirname "$0")/lib/version.sh" valid "${tag#v}"; then
+  die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
+fi
 version="${tag#v}"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"

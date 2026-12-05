@@ -4,6 +4,25 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// The one place the app's version is set; release tags are v<appVersionName>.
+val appVersionName = "0.1.0"
+
+// versionCode = MAJOR*1000000 + MINOR*10000 + PATCH*100 + N (N: the rc number 1-98 for
+// -rc.N, 99 for a final release). Same rule as scripts/lib/version.sh, which the
+// release workflow and both signing scripts apply to the tag; release-apk.sh checks the
+// APK's versionCode against it. A versionName outside the rule fails every build.
+fun versionCodeOf(name: String): Int {
+    val m = Regex(
+        """(0|[1-9][0-9]{0,2}|1[0-9]{3}|20[0-9]{2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-rc\.([1-9]|[1-8][0-9]|9[0-8]))?""",
+    ).matchEntire(name)
+        ?: throw GradleException(
+            "versionName '$name' is not MAJOR.MINOR.PATCH[-rc.N] (MAJOR 0-2099, MINOR and PATCH 0-99, N 1-98)",
+        )
+    val g = m.groupValues
+    val n = if (g[5].isEmpty()) 99 else g[5].toInt()
+    return g[1].toInt() * 1_000_000 + g[2].toInt() * 10_000 + g[3].toInt() * 100 + n
+}
+
 android {
     // The app's identity (owner decision 2026-11-27): the applicationId is
     // permanent once an APK is installed (updates must match it and the
@@ -22,8 +41,8 @@ android {
         applicationId = "dev.silas.vault"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0"
+        versionName = appVersionName
+        versionCode = versionCodeOf(appVersionName)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

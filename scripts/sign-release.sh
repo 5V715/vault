@@ -23,7 +23,6 @@
 set -euo pipefail
 
 REPO=5V715/vault
-TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 TARGETS="aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-musl"
 
 die() {
@@ -34,7 +33,10 @@ die() {
 [ $# = 2 ] || { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 tag="$1"
 key="$2"
-[[ "$tag" =~ $TAG_RE ]] || die "invalid tag '$tag' (expected vX.Y.Z)"
+# The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
+if [[ "$tag" != v* ]] || ! "$(dirname "$0")/lib/version.sh" valid "${tag#v}"; then
+  die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
+fi
 version="${tag#v}"
 
 root="$(cd "$(dirname "$0")/.." && pwd -P)"

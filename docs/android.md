@@ -321,6 +321,21 @@ The `release` workflow builds the unsigned APK for a tag; the owner signs it off
 signs `SHA256SUMS`. The order matters: `SHA256SUMS` is signed **last**, so its signature
 covers the signed APK that is published, not only CI's unsigned one.
 
+### Versions
+
+A release tag is `vX.Y.Z` or, for a release candidate, `vX.Y.Z-rc.N`: no leading zeros,
+MINOR and PATCH 0–99, N 1–98 (MAJOR 0–2099). Anything else (`-beta.1`, `-rc.0`,
+`0.1.100`) is refused by the `release` workflow before anything is built, and by both
+signing scripts. The version is set in one place, `appVersionName` in
+`android/app/build.gradle.kts`; the APK's `versionCode` is derived from it:
+`MAJOR·1 000 000 + MINOR·10 000 + PATCH·100 + N`, with N the rc number, or 99 for a
+final release. So `0.1.0-rc.2` → 10 002, `0.1.0` → 10 099, `0.2.0` → 20 099: every rc
+sorts below its release, every release below the next version. (0.1.0 was published with
+versionCode 1; every derived value is higher, so updates over it work.) The rule lives in
+`scripts/lib/version.sh` (`scripts/lib/version.sh code 0.1.0` prints 10099); the build
+fails for a versionName outside it, and CI checks that the APK's versionCode is the
+derived one.
+
 ### Before the first release (once)
 
 1. (Done: the application id is `dev.silas.vault`, see the note at the top.)
@@ -368,9 +383,9 @@ covers the signed APK that is published, not only CI's unsigned one.
 
 ### Every release
 
-1. Raise `versionCode` and set `versionName` to the release version (the tag without
-   `v`) in `android/app/build.gradle.kts`. The workflow refuses a tag whose version does
-   not equal the APK's `versionName`.
+1. Set `appVersionName` to the release version (the tag without `v`) in
+   `android/app/build.gradle.kts`; `versionCode` follows (see "Versions"). The workflow
+   refuses a tag whose version does not equal the APK's `versionName`.
 2. Tag the commit you reviewed and push the tag, preferably a signed tag
    (`git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3`; with SSH signing set
    `gpg.format=ssh` and, so that `git tag -v` can check it, `gpg.ssh.allowedSignersFile`). The `release` workflow builds
