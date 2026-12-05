@@ -133,7 +133,8 @@ replace_aab() {
 }
 
 # run <name> <repo> <fake> [args...]: runs the script from $tmp/<name>/work (or $cwd),
-# the password on stdin; sets $out, $rc, $log, $jlog.
+# the password on stdin; sets $out, $rc, $log, $jlog. With $jdk_opts: in that
+# JAVA_TOOL_OPTIONS and a German locale.
 run() {
   local name="$1" r="$2" f="$3"
   shift 3
@@ -145,6 +146,7 @@ run() {
   out="$(cd "${cwd:-$tmp/$name/work}" && printf '%s\n' "$pass" | env PATH="$shim:$PATH" \
     VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" VAULT_FAKE_JARSIGNER_LOG="$jlog" \
     JARSIGNER="$jarsigner" KEYTOOL="$keytool" JAVA="$java" BUNDLETOOL_JAR="$jar" \
+    ${jdk_opts:+JAVA_TOOL_OPTIONS="$jdk_opts" LANG=de_DE.UTF-8} \
     "$BASH" "$r/scripts/sign-android-aab.sh" "$@" 2>&1)" || rc=$?
 }
 
@@ -182,8 +184,8 @@ happy_path() {
   check "signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
   check "verifies with jarsigner -verify -strict against that certificate" bash -c \
     "\"\$1\" -printcert -rfc -jarfile \"\$2\" 2>/dev/null | sed -n '/-----BEGIN/,/-----END/p' > \"\$3/c.pem\" &&
-     \"\$1\" -importcert -noprompt -keystore \"\$3/t.p12\" -storetype PKCS12 -storepass trust-test -alias c -file \"\$3/c.pem\" >/dev/null 2>&1 &&
-     \"\$4\" -verify -strict -keystore \"\$3/t.p12\" -storepass trust-test \"\$2\" 2>&1 | grep -qx 'jar verified.'" \
+     \"\$1\" -J-Duser.language=en -importcert -noprompt -keystore \"\$3/t.p12\" -storetype PKCS12 -storepass trust-test -alias c -file \"\$3/c.pem\" >/dev/null 2>&1 &&
+     \"\$4\" -J-Duser.language=en -verify -strict -keystore \"\$3/t.p12\" -storepass trust-test \"\$2\" 2>&1 | grep -qx 'jar verified.'" \
     _ "$keytool" "$w/$play" "$tmp/happy" "$jarsigner"
   check "keeps the bundle's entries" bash -c 'diff <(unzip -Z1 "$1" | sort) <(unzip -Z1 "$2" | grep -Ev "^META-INF/" | sort)' \
     _ "$f/releases/$tag/$aab" "$w/$play"
@@ -460,9 +462,26 @@ published_release_ok() {
   check "uploads nothing" no_upload
 }
 
+# The owner's JDK may speak German: keytool and jarsigner then translate the reports the
+# script reads ("Signaturgeber #1:", "JAR-Datei verifiziert."). The fakes speak German
+# unless called with -J-Duser.language=en; with the real JDK, JAVA_TOOL_OPTIONS and the
+# locale make it German.
+german_jdk() {
+  local r f w
+  r="$(repo german)"; f="$(fake german)"; w="$tmp/german/work"
+  jdk_opts="-Duser.language=de -Duser.country=DE -Duser.language.display=de" \
+    run german "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "German JDK: exits 0" succeeded
+  check "German JDK: writes $play" test -s "$w/$play"
+  check "German JDK: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
+  if [ "$real" = 1 ]; then
+    check "German JDK: the JDK spoke German (jarsigner: JAR-Datei signiert)" says "JAR-Datei signiert"
+  fi
+}
+
 all="happy_path placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
 wrong_identity wrong_source_digest moved_remote_tag hash_mismatch wrong_package wrong_version_code
-already_signed_input invalid_tag published_release_ok"
+already_signed_input invalid_tag published_release_ok german_jdk"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

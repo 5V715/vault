@@ -10,6 +10,10 @@ the JARs the fake jarsigner (same directory) signs.
     the same, each certificate as a PEM-style block.
 -importcert -noprompt -keystore K -storetype PKCS12 -storepass P -alias A -file F
     writes K holding F's certificate.
+
+Leading -J options are taken as the real keytool takes them; the report's language is the
+last -J-Duser.language=..., German without one (as on a JDK whose locale is German), so a
+caller that does not force English output reads "Signaturgeber #1:".
 """
 import re
 import sys
@@ -25,16 +29,23 @@ def certs(jar):
 
 def main():
     a = sys.argv[1:]
+    lang = "de"
+    while a and a[0].startswith("-J"):
+        if a[0].startswith("-J-Duser.language="):
+            lang = a[0].split("=", 1)[1]
+        a = a[1:]
+    signer, certificate, fps = (("Signer", "Certificate", "Certificate fingerprints") if lang == "en"
+                                else ("Signaturgeber", "Zertifikat", "Zertifikatsfingerprints"))
     if a[:2] == ["-printcert", "-jarfile"] and len(a) == 3:
         for i, c in enumerate(certs(a[2]), 1):
             fp = ":".join(c[j:j + 2] for j in range(0, 64, 2)).upper()
-            print(f"Signer #{i}:\n\nCertificate #1:\nOwner: CN=fake\nIssuer: CN=fake\n"
-                  f"Certificate fingerprints:\n\t SHA1: 00:11\n\t SHA256: {fp}\n"
+            print(f"{signer} #{i}:\n\n{certificate} #1:\nOwner: CN=fake\nIssuer: CN=fake\n"
+                  f"{fps}:\n\t SHA1: 00:11\n\t SHA256: {fp}\n"
                   "Signature algorithm name: SHA384withRSA\n")
         return
     if a[:3] == ["-printcert", "-rfc", "-jarfile"] and len(a) == 4:
         for i, c in enumerate(certs(a[3]), 1):
-            print(f"Signer #{i}:\n\nCertificate #1:\n-----BEGIN CERTIFICATE-----\nFAKE-CERT {c}\n-----END CERTIFICATE-----\n")
+            print(f"{signer} #{i}:\n\n{certificate} #1:\n-----BEGIN CERTIFICATE-----\nFAKE-CERT {c}\n-----END CERTIFICATE-----\n")
         return
     if (a[:2] == ["-importcert", "-noprompt"] and len(a) == 12
             and a[2::2] == ["-keystore", "-storetype", "-storepass", "-alias", "-file"] and a[5] == "PKCS12"):

@@ -249,7 +249,11 @@ echo "signing with $ks, alias $key_alias (jarsigner asks for the keystore passwo
 
 # Verify: one signer, one certificate, the pinned one; then -strict with it as the only
 # trust anchor (a self-signed upload certificate fails -strict without one).
-"$keytool" -printcert -jarfile "$signed" > "$tmp/printcert.txt" 2>&1 || {
+# keytool and jarsigner translate their reports ("Signaturgeber #1:" in German): every call
+# whose output is read runs with an English locale. A -J option comes after
+# JAVA_TOOL_OPTIONS and the environment's locale, so it wins over both.
+en=(-J-Duser.language=en -J-Duser.country=US)
+"$keytool" "${en[@]}" -printcert -jarfile "$signed" > "$tmp/printcert.txt" 2>&1 || {
   cat "$tmp/printcert.txt" >&2
   die "keytool could not read the signed bundle's certificate; nothing was written"
 }
@@ -261,17 +265,17 @@ fps="$(sed -nE 's/^[[:space:]]*SHA256: ([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' "$tmp/
 cert="$(printf '%s' "$fps" | tr -d ':' | tr 'A-F' 'a-f')"
 [ "$cert" = "$pin" ] ||
   die "the bundle's signing certificate SHA-256 is '${cert:-none}', but keys/play-upload-cert.sha256 holds $pin (wrong keystore or alias?); nothing was written"
-"$keytool" -printcert -rfc -jarfile "$signed" 2> /dev/null |
+"$keytool" "${en[@]}" -printcert -rfc -jarfile "$signed" 2> /dev/null |
   sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' > "$tmp/upload-cert.pem"
 [ "$(grep -c '^-----BEGIN CERTIFICATE-----$' "$tmp/upload-cert.pem")" = 1 ] ||
   die "could not extract the signing certificate; nothing was written"
 trust_pass=vault-public-truststore # protects only a public certificate
-"$keytool" -importcert -noprompt -keystore "$tmp/trust.p12" -storetype PKCS12 -storepass "$trust_pass" \
+"$keytool" "${en[@]}" -importcert -noprompt -keystore "$tmp/trust.p12" -storetype PKCS12 -storepass "$trust_pass" \
   -alias upload -file "$tmp/upload-cert.pem" > "$tmp/import.log" 2>&1 || {
   cat "$tmp/import.log" >&2
   die "could not build the truststore for jarsigner -verify; nothing was written"
 }
-verify_log="$("$jarsigner" -verify -strict -keystore "$tmp/trust.p12" -storepass "$trust_pass" "$signed" 2>&1)" || {
+verify_log="$("$jarsigner" "${en[@]}" -verify -strict -keystore "$tmp/trust.p12" -storepass "$trust_pass" "$signed" 2>&1)" || {
   printf '%s\n' "$verify_log" >&2
   die "jarsigner -verify -strict failed; nothing was written"
 }
