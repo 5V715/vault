@@ -7,7 +7,7 @@ the JARs the fake jarsigner (same directory) signs.
     the report keytool prints: one "Signer #n:" block per fake signature, with the
     certificate's "SHA256:" fingerprint (upper-case hex, colon-separated).
 -printcert -rfc -jarfile JAR
-    the same, each certificate as a PEM-style block.
+    the same, each certificate as a PEM-style block with CR LF line ends (as JDK 25).
 -importcert -noprompt -keystore K -storetype PKCS12 -storepass P -alias A -file F
     writes K holding F's certificate.
 
@@ -45,17 +45,19 @@ def main():
         return
     if a[:3] == ["-printcert", "-rfc", "-jarfile"] and len(a) == 4:
         for i, c in enumerate(certs(a[3]), 1):
-            print(f"{signer} #{i}:\n\n{certificate} #1:\n-----BEGIN CERTIFICATE-----\nFAKE-CERT {c}\n-----END CERTIFICATE-----\n")
+            # The PEM lines end in CR LF, as JDK 25's keytool writes them (17, 21: LF).
+            print(f"{signer} #{i}:\n\n{certificate} #1:\n"
+                  f"-----BEGIN CERTIFICATE-----\r\nFAKE-CERT {c}\r\n-----END CERTIFICATE-----\r\n")
         return
     if (a[:2] == ["-importcert", "-noprompt"] and len(a) == 12
             and a[2::2] == ["-keystore", "-storetype", "-storepass", "-alias", "-file"] and a[5] == "PKCS12"):
         with open(a[11], encoding="utf-8") as f:
             pem = f.read()
-        m = re.findall(r"^FAKE-CERT [0-9a-f]{64}$", pem, re.MULTILINE)
+        m = re.findall(r"^FAKE-CERT [0-9a-f]{64}\r?$", pem, re.MULTILINE)
         if len(m) != 1:
             sys.exit("keytool error: java.lang.Exception: Input not an X.509 certificate")
         with open(a[3], "w", encoding="utf-8") as f:
-            f.write(m[0] + "\n")
+            f.write(m[0].rstrip("\r") + "\n")
         print("Certificate was added to keystore")
         return
     sys.exit(f"fake keytool: unsupported arguments: {a}")

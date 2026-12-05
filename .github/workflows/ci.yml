@@ -287,7 +287,21 @@ jobs:
         run: /bin/bash scripts/test/sign_android_apk_test.sh
       - name: sign-android-aab.sh tests (fake jarsigner and keytool)
         run: /bin/bash scripts/test/sign_android_aab_test.sh
-      - name: sign-android-aab.sh tests (the JDK's jarsigner and keytool)
+      # The real jarsigner and keytool come from the pinned JDK, not the image's default
+      # (whose keytool output changes between releases: JDK 25 writes PEM with CR LF).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: ${{ env.ANDROID_JDK }}
+      - name: JDK is the pinned build, and its jarsigner and keytool are the ones on PATH
+        if: runner.os == 'Linux'
+        run: |
+          set -euxo pipefail
+          java -version 2>&1 | tee /dev/stderr | grep -F "$ANDROID_JDK" > /dev/null
+          test "$(command -v jarsigner)" = "$JAVA_HOME/bin/jarsigner"
+          test "$(command -v keytool)" = "$JAVA_HOME/bin/keytool"
+      - name: sign-android-aab.sh tests (the pinned JDK's jarsigner and keytool)
         if: runner.os == 'Linux'
         run: VAULT_TEST_REAL_JARSIGNER=1 /bin/bash scripts/test/sign_android_aab_test.sh
       # scripts/showcase.sh (macOS runs it under its stock bash 3.2) against stub tools.

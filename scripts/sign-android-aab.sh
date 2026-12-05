@@ -265,10 +265,17 @@ fps="$(sed -nE 's/^[[:space:]]*SHA256: ([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' "$tmp/
 cert="$(printf '%s' "$fps" | tr -d ':' | tr 'A-F' 'a-f')"
 [ "$cert" = "$pin" ] ||
   die "the bundle's signing certificate SHA-256 is '${cert:-none}', but keys/play-upload-cert.sha256 holds $pin (wrong keystore or alias?); nothing was written"
-"$keytool" "${en[@]}" -printcert -rfc -jarfile "$signed" 2> /dev/null |
+# JDK 25's keytool ends the PEM lines with CR LF (17 and 21: LF); the CRs are dropped.
+"$keytool" "${en[@]}" -printcert -rfc -jarfile "$signed" > "$tmp/printcert-rfc.txt" 2>&1 || {
+  cat "$tmp/printcert-rfc.txt" >&2
+  die "keytool could not print the signing certificate; nothing was written"
+}
+tr -d '\r' < "$tmp/printcert-rfc.txt" |
   sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' > "$tmp/upload-cert.pem"
-[ "$(grep -c '^-----BEGIN CERTIFICATE-----$' "$tmp/upload-cert.pem")" = 1 ] ||
+[ "$(grep -c '^-----BEGIN CERTIFICATE-----$' "$tmp/upload-cert.pem")" = 1 ] || {
+  cat "$tmp/printcert-rfc.txt" >&2
   die "could not extract the signing certificate; nothing was written"
+}
 trust_pass=vault-public-truststore # protects only a public certificate
 "$keytool" "${en[@]}" -importcert -noprompt -keystore "$tmp/trust.p12" -storetype PKCS12 -storepass "$trust_pass" \
   -alias upload -file "$tmp/upload-cert.pem" > "$tmp/import.log" 2>&1 || {

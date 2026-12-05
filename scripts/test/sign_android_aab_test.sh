@@ -183,7 +183,7 @@ happy_path() {
   check "writes $play in the current directory" test -s "$w/$play"
   check "signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
   check "verifies with jarsigner -verify -strict against that certificate" bash -c \
-    "\"\$1\" -printcert -rfc -jarfile \"\$2\" 2>/dev/null | sed -n '/-----BEGIN/,/-----END/p' > \"\$3/c.pem\" &&
+    "\"\$1\" -J-Duser.language=en -printcert -rfc -jarfile \"\$2\" 2>/dev/null | tr -d '\\r' | sed -n '/-----BEGIN/,/-----END/p' > \"\$3/c.pem\" &&
      \"\$1\" -J-Duser.language=en -importcert -noprompt -keystore \"\$3/t.p12\" -storetype PKCS12 -storepass trust-test -alias c -file \"\$3/c.pem\" >/dev/null 2>&1 &&
      \"\$4\" -J-Duser.language=en -verify -strict -keystore \"\$3/t.p12\" -storepass trust-test \"\$2\" 2>&1 | grep -qx 'jar verified.'" \
     _ "$keytool" "$w/$play" "$tmp/happy" "$jarsigner"
@@ -469,13 +469,17 @@ published_release_ok() {
 german_jdk() {
   local r f w
   r="$(repo german)"; f="$(fake german)"; w="$tmp/german/work"
-  jdk_opts="-Duser.language=de -Duser.country=DE -Duser.language.display=de" \
-    run german "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  local opts="-Duser.language=de -Duser.country=DE -Duser.language.display=de"
+  jdk_opts="$opts" run german "$r" "$f" "$tag" "$tmp/offline/upload.p12"
   check "German JDK: exits 0" succeeded
   check "German JDK: writes $play" test -s "$w/$play"
   check "German JDK: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
   if [ "$real" = 1 ]; then
-    check "German JDK: the JDK spoke German (jarsigner: JAR-Datei signiert)" says "JAR-Datei signiert"
+    # The probe is keytool's report, as the script reads it (jarsigner's own messages are
+    # not translated in every JDK build: 17 from Ubuntu prints "jar signed.").
+    check "German JDK: keytool does answer in German there (Signaturgeber #1:)" bash -c \
+      'JAVA_TOOL_OPTIONS="$1" "$2" -printcert -jarfile "$3" 2> /dev/null | grep -q "^Signaturgeber #1:"' \
+      _ "$opts" "$keytool" "$w/$play"
   fi
 }
 
