@@ -9,7 +9,10 @@
 #    placeholder), the release <tag> is a draft, not yet signed (no SHA256SUMS.sig) and
 #    has no signed APK yet, and the keystore lives outside the repository.
 # 2. Downloads SHA256SUMS and vault-android-<version>-unsigned.apk and checks the APK's
-#    hash against its one SHA256SUMS line (as CI wrote it).
+#    hash against its one SHA256SUMS line (as CI wrote it). The draft must also hold the
+#    unsigned AAB vault-android-<version>-unsigned.aab (Google Play; signed by a later
+#    step) with exactly one SHA256SUMS line, or nothing is signed: sign-release.sh
+#    would refuse the release anyway.
 # 3. Checks where the APK comes from, independently of the draft (whose assets anyone with
 #    write access to the repository could replace) and of the remote tag (which they could
 #    move): the commit is the one the owner's local tag <tag> names in this clone (a signed
@@ -80,6 +83,7 @@ fi
 version="${tag#v}"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"
+unsigned_aab="vault-android-$version-unsigned.aab"
 
 pin_file="$root/keys/android-cert.sha256"
 [ -f "$pin_file" ] || die "keys/android-cert.sha256 is missing"
@@ -140,6 +144,7 @@ has() { printf '%s\n' "$assets" | grep -qxF "$1"; }
 has SHA256SUMS.sig && die "release $tag is already signed (SHA256SUMS.sig exists); refusing"
 has "$signed" && die "release $tag already has $signed; to redo it, delete that asset first (gh release delete-asset $tag $signed --repo $REPO) and check SHA256SUMS"
 has "$unsigned" || die "release $tag has no $unsigned"
+has "$unsigned_aab" || die "release $tag has no $unsigned_aab (the release workflow builds it); refusing"
 
 sha256_file() {
   if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -158,6 +163,8 @@ grep -Eqv '^[0-9a-f]{64}  [^ ]+$' "$sums" && die "SHA256SUMS of $tag has a malfo
 awk '{print $2}' "$sums" | grep -qxF "$signed" && die "SHA256SUMS of $tag already lists $signed; refusing"
 [ "$(awk -v f="$unsigned" '$2 == f' "$sums" | wc -l | tr -d ' ')" = 1 ] ||
   die "SHA256SUMS of $tag does not list $unsigned exactly once; refusing"
+[ "$(awk -v f="$unsigned_aab" '$2 == f' "$sums" | wc -l | tr -d ' ')" = 1 ] ||
+  die "SHA256SUMS of $tag does not list $unsigned_aab exactly once; refusing"
 want="$(awk -v f="$unsigned" '$2 == f {print $1}' "$sums")"
 got="$(sha256_file "$tmp/dl/$unsigned")"
 [ "$got" = "$want" ] || die "$unsigned does not match SHA256SUMS (got $got, listed $want); refusing"

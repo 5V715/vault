@@ -49,7 +49,11 @@ android {
 
     buildTypes {
         release {
-            // Unsigned here: the owner signs offline (docs, Task 8).
+            // Unsigned here, APK and bundle alike: the owner signs offline (the APK with the
+            // app key, the AAB with the Play upload key). No signingConfig, set explicitly so
+            // that nothing (a debug key included) can sign bundleRelease; release-aab.sh
+            // fails on any META-INF signature file in the AAB.
+            signingConfig = null
             isMinifyEnabled = false
         }
     }
@@ -63,7 +67,8 @@ android {
         targetCompatibility = JavaVersion.toVersion(libs.versions.jvmTarget.get())
     }
 
-    // No Google-encrypted dependency metadata block in the APK (sideloaded, not Play).
+    // No Google-encrypted dependency metadata block, in the APK or in the bundle: Play does
+    // not require it (owner decision 2026-12-05: maximum security and privacy).
     dependenciesInfo {
         includeInApk = false
         includeInBundle = false

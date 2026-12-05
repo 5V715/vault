@@ -13,8 +13,8 @@ version=1.3.0
 tag="v$version"
 archives="vault-$version-aarch64-apple-darwin.tar.gz vault-$version-aarch64-unknown-linux-musl.tar.gz
 vault-$version-x86_64-apple-darwin.tar.gz vault-$version-x86_64-pc-windows-msvc.zip vault-$version-x86_64-unknown-linux-musl.tar.gz"
-# As scripts/sign-android-apk.sh leaves the draft (its own test runs it for real).
-apks="vault-android-$version-unsigned.apk vault-android-$version.apk"
+# The unsigned AAB is as the workflow ships it; the APKs as scripts/sign-android-apk.sh leaves the draft (its own test runs it for real).
+apks="vault-android-$version-unsigned.apk vault-android-$version.apk vault-android-$version-unsigned.aab"
 # The signed APK as the fake apksigner (scripts/test/fake-apksigner) signs it: a trailer
 # naming the certificate's SHA-256. pin is keys/android-cert.sha256 of every test repo.
 pin="$(printf 'test android certificate' | { sha256sum 2> /dev/null || shasum -a 256; } | awk '{print $1}')"
@@ -217,6 +217,24 @@ sign_requires_signed_apk() {
   check "signed APK not the listed one: uploads nothing" no_upload
 }
 
+sign_requires_unsigned_aab() {
+  local r f d
+  r="$(repo noaab)"; f="$(fake noaab)"
+  d="$f/releases/$tag"
+  rm "$d/vault-android-$version-unsigned.aab"
+  grep -v "  vault-android-$version-unsigned.aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  run noaab "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "no unsigned AAB: fails" failed
+  check "no unsigned AAB: names it" says "vault-android-$version-unsigned.aab"
+  check "no unsigned AAB: uploads nothing" no_upload
+  r="$(repo noaabline)"; f="$(fake noaabline)"
+  d="$f/releases/$tag"
+  grep -v "  vault-android-$version-unsigned.aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  run noaabline "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "AAB asset without a SHA256SUMS line: fails" failed
+  check "AAB asset without a SHA256SUMS line: uploads nothing" no_upload
+}
+
 sign_refuses_swapped_signed_apk() {
   local r f d a
   # Between sign-android-apk.sh and this script someone swaps the signed APK for one
@@ -339,7 +357,7 @@ sign_validates_arguments() {
 
 all="sign_happy_path sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
 sign_refuses_key_inside_repo sign_refuses_wrong_key sign_refuses_placeholder_trust_root
-sign_refuses_unexpected_sums sign_requires_signed_apk sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_ignores_planted_scripts sign_validates_arguments"
+sign_refuses_unexpected_sums sign_requires_signed_apk sign_requires_unsigned_aab sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_ignores_planted_scripts sign_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

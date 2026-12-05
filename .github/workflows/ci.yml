@@ -99,10 +99,10 @@ jobs:
         with:
           cache-provider: basic
           cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
-      - name: JVM tests, lint, debug and unsigned release APKs, FFI test APK
+      - name: JVM tests, lint, debug and unsigned release APKs, release bundle, FFI test APK
         run: >-
           android/ci/gradle.sh --stacktrace
-          :core:test testDebugUnitTest lint assembleDebug assembleRelease :ffi:assembleDebugAndroidTest :app:assembleDebugAndroidTest
+          :core:test testDebugUnitTest lint assembleDebug assembleRelease bundleRelease :ffi:assembleDebugAndroidTest :app:assembleDebugAndroidTest
       - name: no Google Play Services or Firebase in the app
         shell: bash
         run: |

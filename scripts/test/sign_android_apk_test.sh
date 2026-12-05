@@ -27,6 +27,7 @@ archives="vault-$version-aarch64-apple-darwin.tar.gz vault-$version-aarch64-unkn
 vault-$version-x86_64-apple-darwin.tar.gz vault-$version-x86_64-pc-windows-msvc.zip vault-$version-x86_64-unknown-linux-musl.tar.gz"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"
+aab="vault-android-$version-unsigned.aab"
 pass=test-only-password
 
 sha256_file() {
@@ -91,7 +92,8 @@ fake() {
   mkdir -p "$d"
   for a in $archives; do echo "archive $a" > "$d/$a"; done
   if [ "$real" = 1 ]; then cp "$VAULT_TEST_APK" "$d/$unsigned"; else fake_apk dev.silas.vault "$version" > "$d/$unsigned"; fi
-  (cd "$d" && for a in $archives $unsigned; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
+  printf 'FAKE-AAB unsigned bundle\n' > "$d/$aab"
+  (cd "$d" && for a in $archives $unsigned $aab; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
   touch "$d/.draft"
   # The remote tag and the attestation name the commit of the owner's local tag.
   mkdir -p "$f/tags"
@@ -153,7 +155,7 @@ sums_match_assets() {
   local d="$1/releases/$tag" n a h
   n="$(awk '{print $2}' "$d/SHA256SUMS" | LC_ALL=C sort | tr '\n' ' ')"
   # shellcheck disable=SC2086 # word lists
-  [ "$n" = "$(printf '%s\n' $archives $unsigned $signed | LC_ALL=C sort | tr '\n' ' ')" ] || return 1
+  [ "$n" = "$(printf '%s\n' $archives $unsigned $aab $signed | LC_ALL=C sort | tr '\n' ' ')" ] || return 1
   [ "$(awk '{print $2}' "$d/SHA256SUMS" | tr '\n' ' ')" = "$n" ] || return 1 # sorted by name
   while read -r h a; do [ "$(sha256_file "$d/$a")" = "$h" ] || return 1; done < "$d/SHA256SUMS"
 }
@@ -459,6 +461,28 @@ apk_refuses_signed_or_published_release() {
   check "no unsigned APK: uploads nothing" no_upload
 }
 
+# The draft must carry the unsigned AAB (Google Play) with one SHA256SUMS line: without it
+# the release could not be signed by sign-release.sh anyway, so nothing is signed here.
+apk_refuses_missing_aab() {
+  local r f d before
+  r="$(repo noaab)"; f="$(fake noaab)"
+  d="$f/releases/$tag"
+  rm "$d/$aab"
+  sign_apk noaab "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "no AAB asset: fails" failed
+  check "no AAB asset: names the AAB" says "$aab"
+  check "no AAB asset: uploads nothing" no_upload
+  r="$(repo noaabline)"; f="$(fake noaabline)"
+  d="$f/releases/$tag"
+  grep -v "  $aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  before="$(cat "$d/SHA256SUMS")"
+  sign_apk noaabline "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "AAB without a SHA256SUMS line: fails" failed
+  check "AAB without a SHA256SUMS line: says so" says "does not list $aab exactly once"
+  check "AAB without a SHA256SUMS line: uploads nothing" no_upload
+  check "AAB without a SHA256SUMS line: SHA256SUMS unchanged" sums_unchanged "$f" "$before"
+}
+
 apk_refuses_keystore_inside_repo() {
   local r f
   r="$(repo inrepo)"; f="$(fake inrepo)"
@@ -524,7 +548,7 @@ all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused ap
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
 apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
-apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
+apk_refuses_missing_aab apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

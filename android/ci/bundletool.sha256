@@ -1,0 +1,9 @@
+# The one bundletool release that android/ci/release-aab.sh runs, pinned by SHA-256
+# (sha256sum format: <hash>  <file name>). The script downloads exactly
+#   https://github.com/google/bundletool/releases/download/<version>/<file name>
+# and refuses to run it if its SHA-256 differs from the hash below.
+# Version 1.18.3 (latest release tag of github.com/google/bundletool on 2026-12-05).
+# The hash was computed by downloading the JAR once; the release page publishes no
+# checksum to compare it with. To update: download the new JAR, check it, replace
+# this line, and review the diff.
+a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  bundletool-all-1.18.3.jar
