@@ -1,6 +1,6 @@
 # vault: Google Play release chain (design)
 
-Status: draft for owner approval (2026-12-05).
+Status: draft for owner approval (2026-12-05); builder check done and answered.
 
 ## Intent
 
@@ -26,7 +26,8 @@ which never leaves the offline machine. The two channels are deliberately separa
 
 - No app signing key (`f953…`) or upload key goes to Google, CI, or the repository. Google
   generates and holds the Play app signing key (Play's default for new apps); Google only
-  ever sees the upload key's **certificate**.
+  ever sees **certificates** (the upload certificate, and the sideload certificate for
+  developer verification), never a private key.
 - No Play API credential anywhere (owner: manual upload for now).
 - No change to the sideload chain's trust (APK key, signatures, checks) — only the expected
   file lists (the unsigned AAB joins `SHA256SUMS`), the tag gate and the versionCode rule.
@@ -102,6 +103,20 @@ derived value is higher, so updates over it still work.
 - Android 17 local network protection: does any vault path (LAN replicas, a LAN relay) reach
   private addresses? If so, the app needs the declared permission and a Play declaration.
 - `bundletool` and `jarsigner` availability offline (pinned bundletool JAR with SHA-256).
+
+## Owner decisions after the builder check
+
+- **New personal Play account**: production is locked until a closed test has had ≥ 12
+  testers opted in for 14 continuous days. The first release goes to a **closed testing
+  track**; `docs/play-store.md` covers recruiting testers, the 14-day window and applying
+  for production access. rc tags use the closed track from then on.
+- **Register the sideload channel too** (Android developer verification): the same Play
+  Console account registers `dev.silas.vault` for distribution outside Play with the
+  sideload certificate `f953…`. Ownership is proven by uploading one APK signed with the
+  sideload key (the private key never leaves the offline machine; Google gets only the
+  public certificate). `docs/play-store.md` and `docs/android.md` describe the steps; this
+  also changes the anti-goal wording: Google sees the upload certificate **and** the
+  sideload certificate, never a private key.
 
 ## Builder-check calls (Claude's; owner can override)
 
