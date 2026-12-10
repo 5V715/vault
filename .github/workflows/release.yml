@@ -1,12 +1,15 @@
 name: release
 
 # A tag `vX.Y.Z` builds vaultctl, vault-dev and vault-relay for every target and the
-# unsigned Android APK, and creates a DRAFT release holding the archives, the APK and
-# SHA256SUMS. A draft is never installable: the owner signs the APK offline
-# (scripts/sign-android-apk.sh adds it and its hash), reviews SHA256SUMS, signs it
-# offline (scripts/sign-release.sh) and only then publishes. This workflow never signs
-# and never publishes. The archive packaging is deterministic; the compiled binaries
-# and the APK are not claimed to be reproducible.
+# unsigned Android APK and App Bundle (AAB, for Google Play), and creates a DRAFT release
+# holding the archives, the APK, the AAB and SHA256SUMS. A draft is never installable: the
+# owner signs the APK offline (scripts/sign-android-apk.sh adds it and its hash), reviews
+# SHA256SUMS, signs it offline (scripts/sign-release.sh) and only then publishes. For Google
+# Play the owner signs the unsigned AAB offline with the separate upload key
+# (scripts/sign-android-aab.sh, written to the current directory, outside the clone, never
+# uploaded to the release) and uploads it in the Play Console by hand. This workflow never signs and never
+# publishes. The archive packaging is deterministic; the compiled binaries, the APK and the
+# AAB are not claimed to be reproducible.
 
 on:
   push:
@@ -37,7 +40,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-suffix]"; exit 1; }
+          # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH
+          # 0-99, N 1-98; it also gives the Android versionCode. Nothing is built otherwise.
+          if [[ "$TAG" != v* ]] || ! scripts/lib/version.sh valid "${TAG#v}"; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N (MINOR, PATCH 0-99; N 1-98; see scripts/lib/version.sh)"
+            exit 1
+          fi
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: release key is not the placeholder
         run: scripts/check-key.sh
@@ -114,7 +122,8 @@ jobs:
           if-no-files-found: error
 
   # vault-android-<version>-unsigned.apk (all three ABIs, --no-build-cache, APK checks,
-  # versionName = the tag's version). ci.yml runs the same workflow on every push.
+  # versionName = the tag's version) and vault-android-<version>-unsigned.aab (bundletool
+  # manifest checks, no signature). ci.yml runs the same workflow on every push.
   android-apk:
     needs: check-key
     uses: ./.github/workflows/android-release-apk.yml
@@ -123,7 +132,8 @@ jobs:
 
   # A GitHub artifact attestation for the unsigned APK: the owner's offline signing step
   # (scripts/sign-android-apk.sh) verifies it before signing, so a file swapped on the draft
-  # is never signed with the app's key. Only this job can mint attestations.
+  # is never signed with the app's key. Only this job and attest-android-aab (below) can mint
+  # attestations in this workflow.
   attest-android-apk:
     needs: [check-key, android-apk]
     runs-on: ubuntu-latest
@@ -137,19 +147,45 @@ jobs:
         with:
           name: android-release-apk
           path: dist
-      - name: exactly the unsigned APK
+      - name: exactly the unsigned APK and the unsigned AAB
         shell: bash
         env:
           VERSION: ${{ needs.check-key.outputs.version }}
         run: |
           set -euo pipefail
-          [ "$(ls dist)" = "vault-android-${VERSION}-unsigned.apk" ] || { ls -l dist; exit 1; }
+          [ "$(cd dist && printf '%s\n' * | LC_ALL=C sort | tr '\n' ' ')" = "vault-android-${VERSION}-unsigned.aab vault-android-${VERSION}-unsigned.apk " ] || { ls -l dist; exit 1; }
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/vault-android-${{ needs.check-key.outputs.version }}-unsigned.apk
 
+  # The same for the unsigned AAB (Google Play): the owner's offline signing step with the
+  # upload key verifies this attestation first.
+  attest-android-aab:
+    needs: [check-key, android-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-release-apk
+          path: dist
+      - name: exactly the unsigned APK and the unsigned AAB
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-key.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ "$(cd dist && printf '%s\n' * | LC_ALL=C sort | tr '\n' ' ')" = "vault-android-${VERSION}-unsigned.aab vault-android-${VERSION}-unsigned.apk " ] || { ls -l dist; exit 1; }
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/vault-android-${{ needs.check-key.outputs.version }}-unsigned.aab
+
   publish-draft:
-    needs: [check-key, build, android-apk, attest-android-apk]
+    needs: [check-key, build, android-apk, attest-android-apk, attest-android-aab]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,9 +212,10 @@ jobs:
             "vault-${VERSION}-x86_64-apple-darwin.tar.gz"
             "vault-${VERSION}-x86_64-pc-windows-msvc.zip"
             "vault-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "vault-android-${VERSION}-unsigned.aab"
             "vault-android-${VERSION}-unsigned.apk"
           )
-          # Exactly the five archives and the unsigned APK, nothing else. The owner adds
+          # Exactly the five archives, the unsigned AAB and the unsigned APK, nothing else. The owner adds
           # the signed APK and its line (scripts/sign-android-apk.sh) before signing.
           [ "$(printf '%s\n' * | LC_ALL=C sort | tr '\n' ' ')" = "${expected[*]} " ] || { echo "::error::unexpected files:"; ls -l; exit 1; }
           LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS
@@ -197,5 +234,5 @@ jobs:
           pre=()
           if [[ "$TAG" == *-* ]]; then pre=(--prerelease); fi
           gh release create "$TAG" --draft "${pre[@]}" --verify-tag --title "$TAG" \
-            --notes "Draft. Not installable until the APK is signed (scripts/sign-android-apk.sh), SHA256SUMS is signed and the release is published (scripts/sign-release.sh)." \
+            --notes "Draft. Not installable until the APK is signed (scripts/sign-android-apk.sh), SHA256SUMS is signed and the release is published (scripts/sign-release.sh). The unsigned AAB is for Google Play only: sign it offline with the upload key (scripts/sign-android-aab.sh) and upload it in the Play Console; the signed AAB is not published here." \
             dist/*

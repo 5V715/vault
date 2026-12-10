@@ -127,6 +127,7 @@ private fun App(app: VaultApp, presence: BiometricPresence, owner: LifecycleOwne
             onStopSession = pairing::stopSession,
             footer = {
                 OutlinedButton(onClick = { screen = Screen.Settings }, modifier = Modifier.fillMaxWidth()) { Text("Settings") }
+                DebugLocalNetwork.Notice()
                 DebugCa.Setting(app.keys)
             },
         )

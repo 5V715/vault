@@ -7,8 +7,9 @@
 # 1. Checks the trust root (keys/release.pub, keys/allowed_signers) is a real key, the
 #    release <tag> is a draft and not yet signed, and the key lives outside the repository.
 # 2. Downloads SHA256SUMS from the draft, checks it lists exactly the five archives of
-#    <tag> and the unsigned and signed Android APKs (run scripts/sign-android-apk.sh
-#    first), and that the draft holds no other asset. Checks the signed APK on the draft:
+#    <tag>, the unsigned and signed Android APKs (run scripts/sign-android-apk.sh first)
+#    and the unsigned Android App Bundle (vault-android-<version>-unsigned.aab, for Google
+#    Play), and that the draft holds no other asset. Checks the signed APK on the draft:
 #    it matches its line, and apksigner verify --print-certs reports v3, one signer, and
 #    the certificate keys/android-cert.sha256 pins, and aapt2 dump badging reports package
 #    dev.silas.vault and versionName <version> (someone with write access could have
@@ -23,7 +24,6 @@
 set -euo pipefail
 
 REPO=5V715/vault
-TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 TARGETS="aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-musl"
 
 die() {
@@ -34,10 +34,20 @@ die() {
 [ $# = 2 ] || { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 tag="$1"
 key="$2"
-[[ "$tag" =~ $TAG_RE ]] || die "invalid tag '$tag' (expected vX.Y.Z)"
+# The repository root, from this script's own path only: a bare name (bash found the script
+# in PATH, $0 has no directory) would resolve in the current directory, so it is refused;
+# CDPATH is ignored. scripts/lib/version.sh and check-key.sh are taken from this root.
+case "$0" in
+  */*) ;;
+  *) die "run this script by its path (e.g. scripts/sign-release.sh), not by bare name" ;;
+esac
+root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
+# The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
+if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
+  die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
+fi
 version="${tag#v}"
 
-root="$(cd "$(dirname "$0")/.." && pwd -P)"
 "$root/scripts/check-key.sh" "$root" > /dev/null || exit 1
 
 # The key: a regular file (not a symlink) outside the repository.
@@ -80,12 +90,14 @@ gh release download "$tag" --repo "$REPO" -p SHA256SUMS -D "$tmp/dl" > /dev/null
 sums="$tmp/dl/SHA256SUMS"
 [ -f "$sums" ] || die "release $tag has no SHA256SUMS"
 
-# Exactly the five archives and the two APKs of this version, each once, each an asset
-# of the release.
+# Exactly the five archives, the two APKs and the unsigned AAB of this version, each once,
+# each an asset of the release.
 apk="vault-android-$version.apk"
+aab="vault-android-$version-unsigned.aab"
 listed="$(awk '{print $2}' "$sums" | LC_ALL=C sort)"
 expected="vault-android-$version-unsigned.apk
-$apk"
+$apk
+$aab"
 for t in $TARGETS; do
   ext=tar.gz
   case "$t" in *windows*) ext=zip ;; esac
@@ -96,9 +108,12 @@ expected="$(printf '%s\n' "$expected" | sed '/^$/d' | LC_ALL=C sort)"
 if ! printf '%s\n' "$listed" | grep -qxF "$apk" && printf '%s\n' "$assets" | grep -qxF "vault-android-$version-unsigned.apk"; then
   die "SHA256SUMS of $tag does not list the signed APK $apk: sign it first (scripts/sign-android-apk.sh $tag <keystore>); refusing"
 fi
+if ! printf '%s\n' "$listed" | grep -qxF "$aab"; then
+  die "SHA256SUMS of $tag does not list the unsigned AAB $aab (the release workflow adds it); refusing"
+fi
 if grep -Eqv '^[0-9a-f]{64}  [^ ]+$' "$sums" || [ "$listed" != "$expected" ]; then
   cat "$sums" >&2
-  die "SHA256SUMS of $tag does not list exactly the five archives and the two APKs of $version; refusing"
+  die "SHA256SUMS of $tag does not list exactly the five archives, the two APKs and the unsigned AAB of $version; refusing"
 fi
 for a in $listed; do
   printf '%s\n' "$assets" | grep -qxF "$a" || die "SHA256SUMS lists $a, which is not an asset of $tag"

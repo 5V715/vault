@@ -79,4 +79,32 @@ mktree "$tmp/t3" "$line" "release@vault namespaces=\"vault-release\" ssh-ed25519
 expect_tree 1 "job: install.ps1 embeds another key" "$tmp/t3"
 mktree "$tmp/t4" "$line" "$line";               expect_tree 0 "job: keys and both scripts agree" "$tmp/t4"
 
+# The check-key job's first step gates the tag with scripts/lib/version.sh: run that
+# step's script, as written in release.yml, from the repository root.
+tag_step="$tmp/tag-step.sh"
+awk '/^  check-key:/{j=1; next} /^  [a-z-]+:$/{j=0} !j{next}
+  /- name: tag looks like a version/{s=1; next} s && /^      - /{s=0}
+  s && /^        run: \|/{r=1; next} r && /^          /{sub(/^          /, ""); print; next} r{r=0}' \
+  "$repo/.github/workflows/release.yml" > "$tag_step"
+expect_tag() { # expect_tag <0|1> <tag> [version-output]
+  local want="$1" out rc=0
+  : > "$tmp/github_output"
+  out="$(cd "$repo" && TAG="$2" GITHUB_OUTPUT="$tmp/github_output" bash "$tag_step" 2>&1)" || rc=$?
+  if { [ "$want" = 0 ] && [ "$rc" = 0 ] && [ "$(cat "$tmp/github_output")" = "version=$3" ]; } ||
+    { [ "$want" = 1 ] && [ "$rc" != 0 ] && [ ! -s "$tmp/github_output" ]; }; then
+    echo "ok   job: tag '$2' $([ "$want" = 0 ] && echo "accepted" || echo "refused")"
+  else
+    echo "FAIL job: tag '$2' (exit $rc, output '$(cat "$tmp/github_output")')"; echo "$out"; fails=$((fails + 1))
+  fi
+}
+if grep -q 'scripts/lib/version.sh' "$tag_step"; then
+  echo "ok   job: release.yml check-key gates the tag with scripts/lib/version.sh"
+else
+  echo "FAIL job: release.yml check-key gates the tag with scripts/lib/version.sh"; cat "$tag_step"; fails=$((fails + 1))
+fi
+expect_tag 0 v0.1.0 0.1.0
+expect_tag 0 v0.1.0-rc.1 0.1.0-rc.1
+expect_tag 1 v0.1.0-beta.1
+expect_tag 1 0.1.0
+
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

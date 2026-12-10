@@ -32,7 +32,9 @@ Docs: `docs/integration.md` (how an app pairs with a vault and what its UI must 
 `docs/install.md` (prebuilt binaries: signed releases, verifying install scripts, the
 owner's signing procedure), `docs/android.md` (the Android vault app: install, pairing,
 replication, recovery, releases) and `docs/android-manual-checklist.md` (what to test on
-a real phone).
+a real phone);
+`docs/play-store.md` (the Google Play channel next to the sideload one: setup, releases,
+Console texts) and `docs/privacy.md` (the app's privacy policy).
 
 ```sh
 cargo test --workspace

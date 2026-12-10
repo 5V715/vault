@@ -27,6 +27,7 @@ archives="vault-$version-aarch64-apple-darwin.tar.gz vault-$version-aarch64-unkn
 vault-$version-x86_64-apple-darwin.tar.gz vault-$version-x86_64-pc-windows-msvc.zip vault-$version-x86_64-unknown-linux-musl.tar.gz"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"
+aab="vault-android-$version-unsigned.aab"
 pass=test-only-password
 
 sha256_file() {
@@ -68,7 +69,8 @@ other_pin="$(keystore "$tmp/offline/other.p12")" || exit 1
 git_t() { git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false -c gpg.ssh.program=ssh-keygen "$@"; }
 repo() {
   local r="$tmp/$1/repo"
-  mkdir -p "$r/scripts" "$r/keys"
+  mkdir -p "$r/scripts/lib" "$r/keys"
+  cp "$scripts/lib/version.sh" "$r/scripts/lib/"
   cp "$scripts/sign-android-apk.sh" "$scripts/sign-release.sh" "$scripts/check-key.sh" "$r/scripts/"
   printf '%s\n' "$line" > "$r/keys/allowed_signers"
   cat "$tmp/offline/release.pub" > "$r/keys/release.pub"
@@ -90,7 +92,8 @@ fake() {
   mkdir -p "$d"
   for a in $archives; do echo "archive $a" > "$d/$a"; done
   if [ "$real" = 1 ]; then cp "$VAULT_TEST_APK" "$d/$unsigned"; else fake_apk dev.silas.vault "$version" > "$d/$unsigned"; fi
-  (cd "$d" && for a in $archives $unsigned; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
+  printf 'FAKE-AAB unsigned bundle\n' > "$d/$aab"
+  (cd "$d" && for a in $archives $unsigned $aab; do printf '%s  %s\n' "$(sha256_file "$a")" "$a"; done) > "$d/SHA256SUMS"
   touch "$d/.draft"
   # The remote tag and the attestation name the commit of the owner's local tag.
   mkdir -p "$f/tags"
@@ -99,8 +102,12 @@ fake() {
   attest "$f" "$d/$unsigned" "refs/tags/$tag" "$src_commit"
   echo "$f"
 }
-# fake_apk <id> <versionName>: an unsigned APK as the fake aapt2 reads it.
-fake_apk() { printf 'FAKE-APK package=%s versionName=%s versionCode=4\nunsigned apk\n' "$1" "$2"; }
+# fake_apk <id> <versionName> [versionCode]: an unsigned APK as the fake aapt2 reads it
+# (versionCode: by default the one scripts/lib/version.sh derives from versionName).
+fake_apk() {
+  printf 'FAKE-APK package=%s versionName=%s versionCode=%s\nunsigned apk\n' "$1" "$2" \
+    "${3:-$("$scripts/lib/version.sh" code "$2" 2> /dev/null || echo 1)}"
+}
 # attest <fake> <file> [ref] [source-commit] [san]: an attestation as release.yml makes it
 # (fake gh's store): certificate SAN, source ref, source commit.
 attest() {
@@ -152,7 +159,7 @@ sums_match_assets() {
   local d="$1/releases/$tag" n a h
   n="$(awk '{print $2}' "$d/SHA256SUMS" | LC_ALL=C sort | tr '\n' ' ')"
   # shellcheck disable=SC2086 # word lists
-  [ "$n" = "$(printf '%s\n' $archives $unsigned $signed | LC_ALL=C sort | tr '\n' ' ')" ] || return 1
+  [ "$n" = "$(printf '%s\n' $archives $unsigned $aab $signed | LC_ALL=C sort | tr '\n' ' ')" ] || return 1
   [ "$(awk '{print $2}' "$d/SHA256SUMS" | tr '\n' ' ')" = "$n" ] || return 1 # sorted by name
   while read -r h a; do [ "$(sha256_file "$d/$a")" = "$h" ] || return 1; done < "$d/SHA256SUMS"
 }
@@ -361,6 +368,22 @@ apk_checks_identity_and_alignment() {
   check "misaligned: uploads nothing" no_upload
 }
 
+# The versionCode must be the one scripts/lib/version.sh derives from the versionName.
+apk_refuses_wrong_version_code() {
+  [ "$real" = 0 ] || return 0
+  local r f
+  r="$(repo vcode)"; f="$(fake vcode)"
+  fake_apk dev.silas.vault "$version" 4 > "$tmp/vcode/x.apk"
+  replace_unsigned "$f" "$tmp/vcode/x.apk"
+  attest "$f" "$f/releases/$tag/$unsigned" # attested, but with the wrong versionCode
+  : > "$tmp/vcode/apksigner.log"
+  VAULT_FAKE_APKSIGNER_LOG="$tmp/vcode/apksigner.log" sign_apk vcode "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "fails" failed
+  check "names the derived versionCode" says "versionCode 4, not $("$scripts/lib/version.sh" code "$version")"
+  check "never signs" test ! -s "$tmp/vcode/apksigner.log"
+  check "uploads nothing" no_upload
+}
+
 apk_failed_sums_upload_can_be_undone() {
   local r f d keep
   r="$(repo clobber)"; f="$(fake clobber)"
@@ -458,6 +481,28 @@ apk_refuses_signed_or_published_release() {
   check "no unsigned APK: uploads nothing" no_upload
 }
 
+# The draft must carry the unsigned AAB (Google Play) with one SHA256SUMS line: without it
+# the release could not be signed by sign-release.sh anyway, so nothing is signed here.
+apk_refuses_missing_aab() {
+  local r f d before
+  r="$(repo noaab)"; f="$(fake noaab)"
+  d="$f/releases/$tag"
+  rm "$d/$aab"
+  sign_apk noaab "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "no AAB asset: fails" failed
+  check "no AAB asset: names the AAB" says "$aab"
+  check "no AAB asset: uploads nothing" no_upload
+  r="$(repo noaabline)"; f="$(fake noaabline)"
+  d="$f/releases/$tag"
+  grep -v "  $aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  before="$(cat "$d/SHA256SUMS")"
+  sign_apk noaabline "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "AAB without a SHA256SUMS line: fails" failed
+  check "AAB without a SHA256SUMS line: says so" says "does not list $aab exactly once"
+  check "AAB without a SHA256SUMS line: uploads nothing" no_upload
+  check "AAB without a SHA256SUMS line: SHA256SUMS unchanged" sums_unchanged "$f" "$before"
+}
+
 apk_refuses_keystore_inside_repo() {
   local r f
   r="$(repo inrepo)"; f="$(fake inrepo)"
@@ -473,11 +518,47 @@ apk_refuses_keystore_inside_repo() {
   check "missing keystore: refused" failed
 }
 
+# The script finds scripts/lib/version.sh and its repository from its own path only: never
+# through the current directory (run by bare name, bash found it in PATH: $0 has no
+# directory) or CDPATH.
+apk_ignores_planted_scripts() {
+  local r f p d
+  r="$(repo planted)"; f="$(fake planted)"
+  p="$tmp/planted"
+  # Accept-everything stand-ins that leave a mark, where a lookup relative to the current
+  # directory or through CDPATH would find them.
+  for d in "$p/cwd/lib" "$p/scripts/lib" "$p/cdpath/repo/scripts/lib"; do
+    mkdir -p "$d"
+    printf '#!/bin/sh\ntouch "%s/used"\nexit 0\n' "$p" > "$d/version.sh"
+    cp "$d/version.sh" "$d/../check-key.sh"
+    chmod +x "$d/version.sh" "$d/../check-key.sh"
+  done
+  log="$p/gh.log"; : > "$log"
+  rc=0
+  out="$(cd "$p/cwd" && printf '%s\n' "$pass" | env PATH="$r/scripts:$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    "$BASH" sign-android-apk.sh v1.3.0-rc.0 "$tmp/offline/android.p12" 2>&1)" || rc=$?
+  check "run by bare name from a planted directory: fails" failed
+  check "run by bare name: the planted scripts never ran" test ! -e "$p/used"
+  check "run by bare name: talks to nothing" test ! -s "$log"
+  rm -f "$p/used"
+  # Relative path, CDPATH at a planted tree without keys/: the real root (and its pin) is
+  # used, so it gets as far as the (missing) keystore.
+  rc=0
+  out="$(cd "$p" && printf '%s\n' "$pass" | env CDPATH="$p/cdpath" PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    "$BASH" repo/scripts/sign-android-apk.sh "$tag" "$tmp/offline/missing.p12" 2>&1)" || rc=$?
+  check "relative path, CDPATH at a planted tree: uses the real root" says "no such keystore"
+  check "relative path, CDPATH: the planted scripts never ran" test ! -e "$p/used"
+}
+
 apk_validates_arguments() {
   local r f
   r="$(repo args)"; f="$(fake args)"
   sign_apk args "$r" "$f" "1.3.0" "$tmp/offline/android.p12"
   check "tag without v: refused" says "invalid tag"
+  # Outside the version rule (scripts/lib/version.sh): refused before anything else.
+  sign_apk args "$r" "$f" "v1.3.0-rc.0" "$tmp/offline/android.p12"
+  check "tag v1.3.0-rc.0: refused" says "invalid tag"
+  check "tag v1.3.0-rc.0: talks to nothing" test ! -s "$log"
   sign_apk args "$r" "$f" "$tag"
   check "no keystore: usage" failed
   check "no keystore: talks to nothing" test ! -s "$log"
@@ -485,9 +566,9 @@ apk_validates_arguments() {
 
 all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
-apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
+apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_refuses_wrong_version_code apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
-apk_refuses_keystore_inside_repo apk_validates_arguments"
+apk_refuses_missing_aab apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

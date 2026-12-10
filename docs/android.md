@@ -6,7 +6,9 @@ while you use the web app, and replicates each vault to S3 or WebDAV. If the pho
 reachable, the web app does not work: there is no copy of your data anywhere else that
 the browser could use.
 
-It is sideloaded only (no Play Store) and needs no Google Play Services. Design:
+It is distributed on two channels, sideload (signed APK on GitHub, below) and Google Play
+([`docs/play-store.md`](play-store.md)), and needs no Google Play Services. What it stores
+and sends: [`docs/privacy.md`](privacy.md). Design:
 [`docs/superpowers/specs/2026-11-20-android-vault-design.md`](superpowers/specs/2026-11-20-android-vault-design.md).
 What a person has to check on a real phone, because the emulators in CI cannot:
 [`docs/android-manual-checklist.md`](android-manual-checklist.md).
@@ -126,7 +128,7 @@ Then add a replica (below): without one, losing the phone loses the vault.
    vault. **Deny** (or doing nothing for 60 s) refuses.
 3. If the app warns that the pairing mailbox was taken by someone else, approval is
    blocked: someone raced the browser to the relay. Scan a new code.
-4. The session runs: a notification "Vault sessions" with **Stop** stays while a browser
+4. The session runs: a notification ("Vault session running"; "Pairing a browser" before approval) with **Stop** stays while a browser
    is paired. On the lock screen it shows neither the app nor the origin.
 
 Leaving the app while the approval is pending (the Home button, another app) denies it.
@@ -181,6 +183,13 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
    browser after installing `ca.pem` in Android's settings), **Connect to vault**, scan,
    compare, approve, then **Codes match** in the page.
 
+**Android 17 or later:** apps that target API 37 (this one does) need the runtime
+permission `ACCESS_LOCAL_NETWORK` (group Nearby devices) for LAN addresses. The **debug**
+build declares it and asks once when the vault list first shows; allow it. If you deny it,
+the list shows "Local network access is off" with **Ask again** and **Open settings**, and a
+LAN relay or replica would only time out. Release builds do not have the permission
+([`docs/play-store.md`](play-store.md), "Android 17 local network protection").
+
 The vault is bound to the IP: if the computer's address changes, so does the origin,
 and the vault for the old one no longer pairs. Give the computer a DHCP reservation.
 
@@ -193,6 +202,12 @@ that certificate as it is (public roots). Create a vault for `vault-todo` and th
 deployed origin (for example `https://todo.example`), open the page anywhere, scan.
 
 ## Replication
+
+**Replicas and relays must have a public address.** On Android 17 or later a replica (or
+relay) on a LAN or other private address (192.168.x.x, 10.x.x.x, a `.local` name) times out
+in a release build; use a host reachable on the internet, such as a cloud bucket or a server
+with a public name. Debug builds ask for local network access on Android 17 or later (see
+"On your LAN") and can reach such addresses once it is allowed.
 
 Each vault replicates to one or more targets: an **S3-compatible bucket** (endpoint,
 region, bucket, optional prefix, access key; path-style URLs for MinIO and most
@@ -317,9 +332,37 @@ is hidden: allow it.
 
 ## Releases (owner)
 
-The `release` workflow builds the unsigned APK for a tag; the owner signs it offline, then
-signs `SHA256SUMS`. The order matters: `SHA256SUMS` is signed **last**, so its signature
-covers the signed APK that is published, not only CI's unsigned one.
+The `release` workflow builds the unsigned APK and the unsigned App Bundle (AAB) for a tag.
+There are **two chains with two different keys**:
+
+- **Sideload:** the owner signs the APK offline with the sideload key, then signs
+  `SHA256SUMS` ("Every release" below). The order matters: `SHA256SUMS` is signed **last**,
+  so its signature covers the signed APK that is published, not only CI's unsigned one.
+- **Google Play:** the owner signs the AAB offline with a separate **upload key** and uploads
+  it in the Play Console by hand ("Google Play bundle (offline)" below). Google re-signs the
+  app with its own app signing key, so a Play install and a sideload install cannot update
+  each other. The one-time Play setup (closed test, developer verification of the sideload
+  certificate) and the texts the Console asks for are in
+  [`docs/play-store.md`](play-store.md).
+
+Both Android scripts (`sign-android-apk.sh`, `sign-android-aab.sh`) run on the draft
+**before** `sign-release.sh`: `sign-release.sh` signs `SHA256SUMS` and so vouches for every
+asset's hash, so the attested Android artifacts are verified first.
+
+### Versions
+
+A release tag is `vX.Y.Z` or, for a release candidate, `vX.Y.Z-rc.N`: no leading zeros,
+MINOR and PATCH 0–99, N 1–98 (MAJOR 0–2099). Anything else (`-beta.1`, `-rc.0`,
+`0.1.100`) is refused by the `release` workflow before anything is built, and by both
+signing scripts. The version is set in one place, `appVersionName` in
+`android/app/build.gradle.kts`; the APK's `versionCode` is derived from it:
+`MAJOR·1 000 000 + MINOR·10 000 + PATCH·100 + N`, with N the rc number, or 99 for a
+final release. So `0.1.0-rc.2` → 10 002, `0.1.0` → 10 099, `0.2.0` → 20 099: every rc
+sorts below its release, every release below the next version. (0.1.0 was published with
+versionCode 1; every derived value is higher, so updates over it work.) The rule lives in
+`scripts/lib/version.sh` (`scripts/lib/version.sh code 0.1.0` prints 10099); the build
+fails for a versionName outside it, and CI checks that the APK's versionCode is the
+derived one.
 
 ### Before the first release (once)
 
@@ -361,26 +404,59 @@ covers the signed APK that is published, not only CI's unsigned one.
       checks, sign, and upload `vault-android-0.1.0-rc.1.apk`. (If the keystore does not
       exist yet, run it with a throwaway copy made like step 3's: everything up to the
       certificate pin must pass; the pin check then refuses, as it should.)
-   3. optionally run `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the
-      APK on a test phone;
-   4. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
+   3. optionally, once the upload key and `keys/play-upload-cert.sha256` exist (step 6),
+      exercise the bundle's attestation check before the first Play upload: from a
+      directory **outside** the clone, run
+      `<clone>/scripts/sign-android-aab.sh v0.1.0-rc.1 /media/offline/vault-play-upload.p12`
+      (see "Google Play bundle (offline)"). It must pass the attestation, package, version
+      and versionCode checks and write `vault-android-0.1.0-rc.1-play.aab` there; it
+      uploads nothing (delete the file if you do not upload it);
+   4. optionally, after the two Android scripts (the order of "Every release"), run
+      `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the APK on a test
+      phone;
+   5. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
       stays (the ruleset blocks deletions); it is a pre-release and is never published.
+6. For Google Play: create the **upload key** offline, on the signing machine, in its own
+   keystore, with a strong password, and back it up. It is a different key from the
+   sideload key of step 3 (the scripts refuse the same certificate): Play re-signs the
+   app with its own app signing key, and the upload key only proves to Play that a bundle
+   comes from you. Losing it is recoverable (Play support can register a new upload
+   key), but keep it as safe as the sideload keystore:
+
+   ```sh
+   keytool -genkeypair -keystore /media/offline/vault-play-upload.p12 -storetype PKCS12 \
+     -alias vault-play-upload -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=vault play upload"
+   ```
+
+   Commit the upload certificate's SHA-256, lower-case hex, one line (on macOS use
+   `shasum -a 256` for `sha256sum`):
+
+   ```sh
+   keytool -exportcert -keystore /media/offline/vault-play-upload.p12 -alias vault-play-upload | sha256sum | cut -d' ' -f1 > keys/play-upload-cert.sha256
+   ```
+
+   It must differ from `keys/android-cert.sha256`. Until the file holds a real value,
+   `scripts/sign-android-aab.sh` refuses to sign. The first bundle you upload to the Play
+   Console registers this certificate as the app's upload certificate; check that the
+   upload key certificate SHA-256 the Console then shows (App integrity, app signing)
+   equals the file.
 
 ### Every release
 
-1. Raise `versionCode` and set `versionName` to the release version (the tag without
-   `v`) in `android/app/build.gradle.kts`. The workflow refuses a tag whose version does
-   not equal the APK's `versionName`.
+1. Set `appVersionName` to the release version (the tag without `v`) in
+   `android/app/build.gradle.kts`; `versionCode` follows (see "Versions"). The workflow
+   refuses a tag whose version does not equal the APK's `versionName`.
 2. Tag the commit you reviewed and push the tag, preferably a signed tag
    (`git tag -s v1.2.3 -m v1.2.3 && git push origin v1.2.3`; with SSH signing set
    `gpg.format=ssh` and, so that `git tag -v` can check it, `gpg.ssh.allowedSignersFile`). The `release` workflow builds
    the tools and, through `.github/workflows/android-release-apk.yml`, the APK with all
    three ABIs from a clean state (no Gradle cache, `--no-build-cache`), runs the APK
    checks (application id `dev.silas.vault`, versionName = tag), creates a GitHub
-   **artifact attestation** for `vault-android-1.2.3-unsigned.apk` (job
-   `attest-android-apk`, the only job allowed to mint one), and creates a **draft** holding
-   the archives, the unsigned APK and `SHA256SUMS` over all of them. (`ci` runs the same
-   APK workflow on every push.)
+   **artifact attestation** for `vault-android-1.2.3-unsigned.apk` and one for
+   `vault-android-1.2.3-unsigned.aab` (jobs `attest-android-apk` and `attest-android-aab`,
+   the only jobs of the workflow allowed to mint one), and creates a **draft** holding the
+   archives, the unsigned APK, the unsigned AAB and `SHA256SUMS` over all of them. (`ci`
+   runs the same APK workflow on every push.)
 3. On the signing machine. It needs `gh` (logged in) and, from the SDK build tools 35 or
    later, `apksigner`, `aapt2` and `zipalign` (set `APKSIGNER`, `AAPT2`, `ZIPALIGN` to their
    paths if they are not on `PATH`). The keystore stays offline; `gh` needs the network
@@ -416,8 +492,8 @@ covers the signed APK that is published, not only CI's unsigned one.
      https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/v1.2.3
      --source-ref refs/tags/v1.2.3 --source-digest <commit> --deny-self-hosted-runners`
      (`--signer-workflow` would also accept a look-alike such as `release.yml.yml`);
-   - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault` and
-     versionName `1.2.3`.
+   - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault`,
+     versionName `1.2.3` and the derived versionCode (see "Versions").
 
    Then it signs with
    `apksigner sign --ks <keystore> --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false`
@@ -426,20 +502,27 @@ covers the signed APK that is published, not only CI's unsigned one.
    pinned certificate, and checks the alignment (`zipalign -c -P 16 4`: 16 KB pages for
    the native libraries). Only then does it upload `vault-android-1.2.3.apk`, replace
    `SHA256SUMS` with one that also lists it, and check the draft serves that file.
-4. Then sign and publish as for every release ([`docs/install.md`](install.md),
+4. Sign the bundle for Google Play, on the draft, from a directory outside the clone, as
+   in "Google Play bundle (offline)" below:
+   `<clone>/scripts/sign-android-aab.sh v1.2.3 /media/offline/vault-play-upload.p12`. It
+   verifies the bundle's attestation, changes nothing on the draft and writes
+   `vault-android-1.2.3-play.aab` for the Play Console (uploaded by hand, after step 5).
+   Run it **before** step 5: `sign-release.sh` signs `SHA256SUMS` and so vouches for every
+   asset's hash, so the attested Android artifacts are verified first.
+5. Then sign and publish as for every release ([`docs/install.md`](install.md),
    "Release procedure"). `sign-release.sh` now also needs `apksigner` and `aapt2`:
 
    ```sh
    scripts/sign-release.sh v1.2.3 /media/offline/vault-release
    ```
 
-   It requires `SHA256SUMS` to list exactly the five archives and both APKs, and the
-   draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
+   It requires `SHA256SUMS` to list exactly the five archives, both APKs and the unsigned
+   AAB, and the draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
    the draft is the one listed **and** that `apksigner verify --print-certs` shows v3,
    one signer and the pinned certificate, and that `aapt2` shows package `dev.silas.vault`
    and versionName `1.2.3` (a swap of the APK and its line since step 3, even for another
    APK you signed, is refused), before it asks you to sign. It needs `aapt2` too.
-5. Install the published APK on a phone over the previous release (the update path) and
+6. Install the published APK on a phone over the previous release (the update path) and
    go through the release part of the [manual checklist](android-manual-checklist.md).
 
 If step 3 fails while uploading, it says what is on the draft:
@@ -451,7 +534,51 @@ If step 3 fails while uploading, it says what is on the draft:
   then `gh release delete-asset v1.2.3 vault-android-1.2.3.apk --yes --repo 5V715/vault`,
   then run step 3 again.
 
-Both scripts are tested against a fake GitHub (`scripts/test/sign_android_apk_test.sh`,
+### Google Play bundle (offline)
+
+The `release` workflow also puts an unsigned App Bundle on the release,
+`vault-android-1.2.3-unsigned.aab`, listed in `SHA256SUMS` and attested like the APK. The
+owner signs it offline with the upload key (see "Before the first release", step 6) and
+uploads it to the Play Console by hand. Run it on the draft, before `sign-release.sh`
+("Every release", step 4); it also works on a published release, and changes neither: the
+script uploads nothing. It needs `gh` (logged in),
+`unzip` and a JDK (`java`, `jarsigner`, `keytool`; set `JAVA`, `JARSIGNER`, `KEYTOOL` if
+they are not on `PATH`). Run it from your own clone, which holds your tag, but from a
+current directory **outside** the clone: the signed bundle is written there.
+
+```sh
+cd /media/offline/play
+~/src/vault/scripts/sign-android-aab.sh v1.2.3 /media/offline/vault-play-upload.p12 [alias]
+```
+
+`--bundle` and `--trusted-root` work as for `sign-android-apk.sh` (download the bundle for
+`vault-android-1.2.3-unsigned.aab`). Before signing anything it:
+- checks `keys/play-upload-cert.sha256` is set and differs from `keys/android-cert.sha256`,
+  that the keystore and the current directory are outside the clone, and that
+  `vault-android-1.2.3-play.aab` does not exist there yet;
+- takes the commit from your local tag, requires the remote tag to name it, checks the
+  bundle against `SHA256SUMS` and verifies its attestation exactly as the APK script does
+  (`--cert-identity …/release.yml@refs/tags/v1.2.3`, `--source-digest <commit>`,
+  `--deny-self-hosted-runners`);
+- runs the pinned bundletool (`android/ci/bundletool.sha256`; downloaded from its GitHub
+  release, or `BUNDLETOOL_JAR=<path>`; either way it refuses a JAR whose SHA-256 differs)
+  `dump manifest`: package `dev.silas.vault`, versionName `1.2.3` and the derived
+  versionCode (see "Versions"), and refuses a bundle that is already signed.
+
+Then it signs a copy in a private temporary directory with
+`jarsigner -sigalg SHA256withRSA -digestalg SHA-256` (jarsigner asks for the password; it
+is never on a command line or in the environment), requires one signer whose certificate
+SHA-256 equals `keys/play-upload-cert.sha256` and `jarsigner -verify -strict` with that
+certificate as the trust anchor, and only then writes `vault-android-1.2.3-play.aab` and
+prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing track;
+[`docs/play-store.md`](play-store.md), "Every release"). The `-verify` step uses a throwaway
+truststore in the script's temporary directory with a **fixed password on the `keytool` and
+`jarsigner` command lines**; that is acceptable because it holds only the public upload
+certificate. The keystore password with the private key is never on a command line.
+`scripts/test/sign_android_aab_test.sh` tests it against the fake GitHub, with fake
+`jarsigner`/`keytool` and, in CI on Linux, the JDK's.
+
+`sign-android-apk.sh` and `sign-release.sh` are tested against a fake GitHub (`scripts/test/sign_android_apk_test.sh`,
 `scripts/test/sign_release_test.sh`); CI also runs the signing procedure with the real
 `apksigner`, `aapt2` and `zipalign` on each built APK, with a throwaway keystore (the
 attestation check there runs against the fake GitHub: real attestations exist only for

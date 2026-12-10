@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only (merged on top of src/main's): the Android 17 local network
+     permission (NEARBY_DEVICES group, runtime), so the LAN showcase and a LAN relay or
+     replica work while developing. Release builds do not declare it (public hosts only,
+     docs/play-store.md); check-apks.sh asserts both. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+</manifest>

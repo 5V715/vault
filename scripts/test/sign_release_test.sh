@@ -13,8 +13,8 @@ version=1.3.0
 tag="v$version"
 archives="vault-$version-aarch64-apple-darwin.tar.gz vault-$version-aarch64-unknown-linux-musl.tar.gz
 vault-$version-x86_64-apple-darwin.tar.gz vault-$version-x86_64-pc-windows-msvc.zip vault-$version-x86_64-unknown-linux-musl.tar.gz"
-# As scripts/sign-android-apk.sh leaves the draft (its own test runs it for real).
-apks="vault-android-$version-unsigned.apk vault-android-$version.apk"
+# The unsigned AAB is as the workflow ships it; the APKs as scripts/sign-android-apk.sh leaves the draft (its own test runs it for real).
+apks="vault-android-$version-unsigned.apk vault-android-$version.apk vault-android-$version-unsigned.aab"
 # The signed APK as the fake apksigner (scripts/test/fake-apksigner) signs it: a trailer
 # naming the certificate's SHA-256. pin is keys/android-cert.sha256 of every test repo.
 pin="$(printf 'test android certificate' | { sha256sum 2> /dev/null || shasum -a 256; } | awk '{print $1}')"
@@ -36,7 +36,8 @@ line="release@vault namespaces=\"vault-release\" $(awk '{print $1 " " $2}' "$tmp
 # repo <name> [signers-line pub-line]: a copy of the scripts with the given trust root.
 repo() {
   local r="$tmp/$1/repo"
-  mkdir -p "$r/scripts" "$r/keys"
+  mkdir -p "$r/scripts/lib" "$r/keys"
+  cp "$scripts/lib/version.sh" "$r/scripts/lib/"
   cp "$scripts/sign-release.sh" "$scripts/check-key.sh" "$r/scripts/"
   printf '%s\n' "${2:-$line}" > "$r/keys/allowed_signers"
   printf '%s\n' "${3:-$(cat "$tmp/offline/release.pub")}" > "$r/keys/release.pub"
@@ -216,6 +217,24 @@ sign_requires_signed_apk() {
   check "signed APK not the listed one: uploads nothing" no_upload
 }
 
+sign_requires_unsigned_aab() {
+  local r f d
+  r="$(repo noaab)"; f="$(fake noaab)"
+  d="$f/releases/$tag"
+  rm "$d/vault-android-$version-unsigned.aab"
+  grep -v "  vault-android-$version-unsigned.aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  run noaab "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "no unsigned AAB: fails" failed
+  check "no unsigned AAB: names it" says "vault-android-$version-unsigned.aab"
+  check "no unsigned AAB: uploads nothing" no_upload
+  r="$(repo noaabline)"; f="$(fake noaabline)"
+  d="$f/releases/$tag"
+  grep -v "  vault-android-$version-unsigned.aab\$" "$d/SHA256SUMS" > "$d/s"; mv "$d/s" "$d/SHA256SUMS"
+  run noaabline "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "AAB asset without a SHA256SUMS line: fails" failed
+  check "AAB asset without a SHA256SUMS line: uploads nothing" no_upload
+}
+
 sign_refuses_swapped_signed_apk() {
   local r f d a
   # Between sign-android-apk.sh and this script someone swaps the signed APK for one
@@ -290,11 +309,47 @@ sign_requires_gh_login() {
   check "uploads nothing" no_upload
 }
 
+# The script finds scripts/lib/version.sh and check-key.sh from its own path only: never
+# through the current directory (run by bare name, bash found it in PATH: $0 has no
+# directory) or CDPATH.
+sign_ignores_planted_scripts() {
+  local r f p d
+  r="$(repo planted)"; f="$(fake planted)"
+  p="$tmp/planted"
+  # Accept-everything stand-ins that leave a mark, where a lookup relative to the current
+  # directory or through CDPATH would find them.
+  for d in "$p/cwd/lib" "$p/scripts/lib" "$p/cdpath/repo/scripts/lib"; do
+    mkdir -p "$d"
+    printf '#!/bin/sh\ntouch "%s/used"\nexit 0\n' "$p" > "$d/version.sh"
+    cp "$d/version.sh" "$d/../check-key.sh"
+    chmod +x "$d/version.sh" "$d/../check-key.sh"
+  done
+  log="$p/gh.log"; : > "$log"
+  rc=0
+  out="$(cd "$p/cwd" && printf 'y\n' | env PATH="$r/scripts:$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    "$BASH" sign-release.sh v1.3.0-beta.1 "$tmp/offline/release" 2>&1)" || rc=$?
+  check "run by bare name from a planted directory: fails" failed
+  check "run by bare name: the planted scripts never ran" test ! -e "$p/used"
+  check "run by bare name: talks to nothing" test ! -s "$log"
+  rm -f "$p/used"
+  rc=0
+  out="$(cd "$p" && printf 'y\n' | env CDPATH="$p/cdpath" PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
+    APKSIGNER="$scripts/test/fake-apksigner/apksigner" AAPT2="$scripts/test/fake-android-tools/aapt2" \
+    "$BASH" repo/scripts/sign-release.sh "$tag" "$tmp/offline/release" 2>&1)" || rc=$?
+  check "relative path, CDPATH at a planted tree: signs with the real root" succeeded
+  check "relative path, CDPATH: the planted scripts never ran" test ! -e "$p/used"
+  check "relative path, CDPATH: signature valid under the real keys" valid_sig "$f" "$r"
+}
+
 sign_validates_arguments() {
   local r f
   r="$(repo args)"; f="$(fake args)"
   run args "$r" "$f" y "1.3.0" "$tmp/offline/release"
   check "tag without v: refused" says "invalid tag"
+  # Outside the version rule (scripts/lib/version.sh): refused before anything else.
+  run args "$r" "$f" y "v1.3.0-beta.1" "$tmp/offline/release"
+  check "tag v1.3.0-beta.1: refused" says "invalid tag"
+  check "tag v1.3.0-beta.1: talks to nothing" test ! -s "$log"
   run args "$r" "$f" y "$tag"
   check "no key: usage" failed
   check "no key: talks to nothing" test ! -s "$log"
@@ -302,7 +357,7 @@ sign_validates_arguments() {
 
 all="sign_happy_path sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
 sign_refuses_key_inside_repo sign_refuses_wrong_key sign_refuses_placeholder_trust_root
-sign_refuses_unexpected_sums sign_requires_signed_apk sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_validates_arguments"
+sign_refuses_unexpected_sums sign_requires_signed_apk sign_requires_unsigned_aab sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_ignores_planted_scripts sign_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

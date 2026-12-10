@@ -9,7 +9,10 @@
 #    placeholder), the release <tag> is a draft, not yet signed (no SHA256SUMS.sig) and
 #    has no signed APK yet, and the keystore lives outside the repository.
 # 2. Downloads SHA256SUMS and vault-android-<version>-unsigned.apk and checks the APK's
-#    hash against its one SHA256SUMS line (as CI wrote it).
+#    hash against its one SHA256SUMS line (as CI wrote it). The draft must also hold the
+#    unsigned AAB vault-android-<version>-unsigned.aab (Google Play; signed by a later
+#    step) with exactly one SHA256SUMS line, or nothing is signed: sign-release.sh
+#    would refuse the release anyway.
 # 3. Checks where the APK comes from, independently of the draft (whose assets anyone with
 #    write access to the repository could replace) and of the remote tag (which they could
 #    move): the commit is the one the owner's local tag <tag> names in this clone (a signed
@@ -18,8 +21,8 @@
 #    https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/<tag> from that
 #    commit (gh attestation verify --cert-identity --source-digest; with --bundle, from a
 #    bundle downloaded beforehand, and with --trusted-root also without fetching Sigstore's
-#    trust root). And what it is: aapt2 dump badging must say package dev.silas.vault and
-#    versionName <version>.
+#    trust root). And what it is: aapt2 dump badging must say package dev.silas.vault,
+#    versionName <version> and the versionCode scripts/lib/version.sh derives from it.
 # 4. Signs it: apksigner sign --ks <keystore> with v2 and v3 enabled, v1 and v4 off
 #    (minSdk 30 needs no v1; no v4 file). apksigner asks for the keystore password. For a
 #    minSdk of 28 or more apksigner writes only the v3 signature: every device that can
@@ -37,7 +40,6 @@
 set -euo pipefail
 
 REPO=5V715/vault
-TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
 die() {
   echo "sign-android-apk.sh: error: $*" >&2
@@ -66,12 +68,23 @@ tag="$1"
 ks="$2"
 alias_args=() # empty-safe expansion below: macOS bash 3.2 treats an empty array as unset
 if [ $# = 3 ]; then alias_args=(--ks-key-alias "$3"); fi
-[[ "$tag" =~ $TAG_RE ]] || die "invalid tag '$tag' (expected vX.Y.Z)"
+# The repository root, from this script's own path only: a bare name (bash found the script
+# in PATH, $0 has no directory) would resolve in the current directory, so it is refused;
+# CDPATH is ignored. scripts/lib/version.sh and check-key.sh are taken from this root.
+case "$0" in
+  */*) ;;
+  *) die "run this script by its path (e.g. scripts/sign-android-apk.sh), not by bare name" ;;
+esac
+root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
+# The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
+if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
+  die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
+fi
 version="${tag#v}"
 unsigned="vault-android-$version-unsigned.apk"
 signed="vault-android-$version.apk"
+unsigned_aab="vault-android-$version-unsigned.aab"
 
-root="$(cd "$(dirname "$0")/.." && pwd -P)"
 pin_file="$root/keys/android-cert.sha256"
 [ -f "$pin_file" ] || die "keys/android-cert.sha256 is missing"
 pin="$(tr -d ' \r\n' < "$pin_file")"
@@ -131,6 +144,7 @@ has() { printf '%s\n' "$assets" | grep -qxF "$1"; }
 has SHA256SUMS.sig && die "release $tag is already signed (SHA256SUMS.sig exists); refusing"
 has "$signed" && die "release $tag already has $signed; to redo it, delete that asset first (gh release delete-asset $tag $signed --repo $REPO) and check SHA256SUMS"
 has "$unsigned" || die "release $tag has no $unsigned"
+has "$unsigned_aab" || die "release $tag has no $unsigned_aab (the release workflow builds it); refusing"
 
 sha256_file() {
   if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -149,6 +163,8 @@ grep -Eqv '^[0-9a-f]{64}  [^ ]+$' "$sums" && die "SHA256SUMS of $tag has a malfo
 awk '{print $2}' "$sums" | grep -qxF "$signed" && die "SHA256SUMS of $tag already lists $signed; refusing"
 [ "$(awk -v f="$unsigned" '$2 == f' "$sums" | wc -l | tr -d ' ')" = 1 ] ||
   die "SHA256SUMS of $tag does not list $unsigned exactly once; refusing"
+[ "$(awk -v f="$unsigned_aab" '$2 == f' "$sums" | wc -l | tr -d ' ')" = 1 ] ||
+  die "SHA256SUMS of $tag does not list $unsigned_aab exactly once; refusing"
 want="$(awk -v f="$unsigned" '$2 == f {print $1}' "$sums")"
 got="$(sha256_file "$tmp/dl/$unsigned")"
 [ "$got" = "$want" ] || die "$unsigned does not match SHA256SUMS (got $got, listed $want); refusing"
@@ -175,7 +191,12 @@ apk_id="$(sed -nE "s/^package: name='([^']*)'.*/\1/p" <<< "$badging")"
 apk_version="$(sed -nE "s/^package: .* versionName='([^']*)'.*/\1/p" <<< "$badging")"
 [ "$apk_id" = "$APP_ID" ] || die "$unsigned is package '${apk_id:-?}', not $APP_ID; nothing was signed"
 [ "$apk_version" = "$version" ] || die "$unsigned has versionName '${apk_version:-?}', not $version; nothing was signed"
-echo "identity: $APP_ID $apk_version"
+# The versionCode rule (scripts/lib/version.sh code), as CI and sign-android-aab.sh check it.
+apk_code="$(sed -nE "s/^package: .* versionCode='([^']*)'.*/\1/p" <<< "$badging")"
+want_code="$("$root/scripts/lib/version.sh" code "$version")" || die "cannot derive the versionCode of $version"
+[ "$apk_code" = "$want_code" ] ||
+  die "$unsigned has versionCode ${apk_code:-?}, not $want_code (scripts/lib/version.sh code $version); nothing was signed"
+echo "identity: $APP_ID $apk_version (versionCode $apk_code)"
 
 echo "signing with $ks (apksigner asks for the keystore password)"
 "$apksigner" sign --ks "$ks" ${alias_args[@]+"${alias_args[@]}"} \
