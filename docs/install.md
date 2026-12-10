@@ -194,7 +194,8 @@ fetch the script again. Publish the new fingerprint too.
 
 1. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`. The `release` workflow
    builds the five targets and the unsigned Android APK, and creates a **draft** release
-   holding the five archives, `vault-android-1.2.3-unsigned.apk` and `SHA256SUMS`. It never signs and never publishes. A tag with a suffix
+   holding the five archives, `vault-android-1.2.3-unsigned.apk`,
+   `vault-android-1.2.3-unsigned.aab` (Google Play) and `SHA256SUMS`. It never signs and never publishes. A tag with a suffix
    (`v1.3.0-rc.1`) becomes a pre-release: the install scripts install it only when it is
    named with `--version`.
 2. Check the workflow run (the five builds, the APK, and the `SHA256SUMS` it printed).
@@ -207,7 +208,10 @@ fetch the script again. Publish the new fingerprint too.
    id and version. Protect `v*` tags with a repository ruleset (no updates or deletions,
    creation restricted to you); see [`docs/android.md`](android.md), "Before the first
    release". See [`docs/android.md`](android.md),
-   "Releases".
+   "Releases". Then sign the Google Play bundle with `scripts/sign-android-aab.sh`
+   (it checks the AAB's attestation; [`docs/android.md`](android.md), "Every release",
+   step 4). Both run before the next step: `sign-release.sh` signs `SHA256SUMS` and so
+   vouches for every asset's hash, so the attested Android artifacts are verified first.
 4. On the signing machine, with the key available:
 
    ```sh

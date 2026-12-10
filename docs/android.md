@@ -345,6 +345,10 @@ There are **two chains with two different keys**:
   certificate) and the texts the Console asks for are in
   [`docs/play-store.md`](play-store.md).
 
+Both Android scripts (`sign-android-apk.sh`, `sign-android-aab.sh`) run on the draft
+**before** `sign-release.sh`: `sign-release.sh` signs `SHA256SUMS` and so vouches for every
+asset's hash, so the attested Android artifacts are verified first.
+
 ### Versions
 
 A release tag is `vX.Y.Z` or, for a release candidate, `vX.Y.Z-rc.N`: no leading zeros,
@@ -407,8 +411,9 @@ derived one.
       (see "Google Play bundle (offline)"). It must pass the attestation, package, version
       and versionCode checks and write `vault-android-0.1.0-rc.1-play.aab` there; it
       uploads nothing (delete the file if you do not upload it);
-   4. optionally run `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the
-      APK on a test phone;
+   4. optionally, after the two Android scripts (the order of "Every release"), run
+      `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the APK on a test
+      phone;
    5. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
       stays (the ruleset blocks deletions); it is a pre-release and is never published.
 6. For Google Play: create the **upload key** offline, on the signing machine, in its own
@@ -497,20 +502,27 @@ derived one.
    pinned certificate, and checks the alignment (`zipalign -c -P 16 4`: 16 KB pages for
    the native libraries). Only then does it upload `vault-android-1.2.3.apk`, replace
    `SHA256SUMS` with one that also lists it, and check the draft serves that file.
-4. Then sign and publish as for every release ([`docs/install.md`](install.md),
+4. Sign the bundle for Google Play, on the draft, from a directory outside the clone, as
+   in "Google Play bundle (offline)" below:
+   `<clone>/scripts/sign-android-aab.sh v1.2.3 /media/offline/vault-play-upload.p12`. It
+   verifies the bundle's attestation, changes nothing on the draft and writes
+   `vault-android-1.2.3-play.aab` for the Play Console (uploaded by hand, after step 5).
+   Run it **before** step 5: `sign-release.sh` signs `SHA256SUMS` and so vouches for every
+   asset's hash, so the attested Android artifacts are verified first.
+5. Then sign and publish as for every release ([`docs/install.md`](install.md),
    "Release procedure"). `sign-release.sh` now also needs `apksigner` and `aapt2`:
 
    ```sh
    scripts/sign-release.sh v1.2.3 /media/offline/vault-release
    ```
 
-   It requires `SHA256SUMS` to list exactly the five archives and both APKs, and the
-   draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
+   It requires `SHA256SUMS` to list exactly the five archives, both APKs and the unsigned
+   AAB, and the draft to hold no other asset (beside `SHA256SUMS`). It checks that the signed APK on
    the draft is the one listed **and** that `apksigner verify --print-certs` shows v3,
    one signer and the pinned certificate, and that `aapt2` shows package `dev.silas.vault`
    and versionName `1.2.3` (a swap of the APK and its line since step 3, even for another
    APK you signed, is refused), before it asks you to sign. It needs `aapt2` too.
-5. Install the published APK on a phone over the previous release (the update path) and
+6. Install the published APK on a phone over the previous release (the update path) and
    go through the release part of the [manual checklist](android-manual-checklist.md).
 
 If step 3 fails while uploading, it says what is on the draft:
@@ -527,8 +539,9 @@ If step 3 fails while uploading, it says what is on the draft:
 The `release` workflow also puts an unsigned App Bundle on the release,
 `vault-android-1.2.3-unsigned.aab`, listed in `SHA256SUMS` and attested like the APK. The
 owner signs it offline with the upload key (see "Before the first release", step 6) and
-uploads it to the Play Console by hand. This works on the draft or on the published
-release and changes neither: the script uploads nothing. It needs `gh` (logged in),
+uploads it to the Play Console by hand. Run it on the draft, before `sign-release.sh`
+("Every release", step 4); it also works on a published release, and changes neither: the
+script uploads nothing. It needs `gh` (logged in),
 `unzip` and a JDK (`java`, `jarsigner`, `keytool`; set `JAVA`, `JARSIGNER`, `KEYTOOL` if
 they are not on `PATH`). Run it from your own clone, which holds your tag, but from a
 current directory **outside** the clone: the signed bundle is written there.

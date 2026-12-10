@@ -92,9 +92,10 @@ Console). Owner decision: the first release goes to a **closed testing track**.
 1. Tag and let CI build, exactly as in [`docs/android.md`](android.md), "Every release",
    steps 1 and 2. Wait for the **draft** with `vault-android-<version>-unsigned.aab`,
    `-unsigned.apk` and `SHA256SUMS`.
-2. Sign the sideload chain as today: `scripts/sign-android-apk.sh <tag> <sideload keystore>`,
-   then `scripts/sign-release.sh <tag> <release key>` (step 3 and 4 there).
-3. Sign the bundle for Play, offline, from a folder **outside** the clone:
+2. Sign the sideload APK on the draft: `scripts/sign-android-apk.sh <tag> <sideload keystore>`
+   ([`docs/android.md`](android.md), "Every release", step 3).
+3. Sign the bundle for Play on the draft, offline, from a folder **outside** the clone
+   (step 4 there):
 
    ```sh
    cd /media/offline/play
@@ -106,10 +107,13 @@ Console). Owner decision: the first release goes to a **closed testing track**.
    `keys/play-upload-cert.sha256` and writes `vault-android-1.2.3-play.aab` there, printing
    its SHA-256. It uploads nothing. Details: [`docs/android.md`](android.md), "Google Play
    bundle (offline)".
-4. In the Play Console create a release on the right track (rc: closed testing; final:
+4. Only then sign and publish the release: `scripts/sign-release.sh <tag> <release key>`
+   (step 5 there). `sign-release.sh` signs `SHA256SUMS` and so vouches for every asset's
+   hash, so the attested Android artifacts are verified first (steps 2 and 3).
+5. In the Play Console create a release on the right track (rc: closed testing; final:
    production, once Google has granted it), upload the `-play.aab`, paste release notes and
    roll it out. Confirm the Console's `versionCode` and `versionName` match the tag.
-5. Install from the Play track on a test phone and walk through the
+6. Install from the Play track on a test phone and walk through the
    [manual checklist](android-manual-checklist.md).
 
 ### The script's truststore
