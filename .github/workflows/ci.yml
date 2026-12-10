@@ -321,28 +321,38 @@ jobs:
           WANT_JDK: ${{ matrix.jdk }}
         run: |
           set -euxo pipefail
-          java -version 2>&1 | tee /dev/stderr | grep -F "$WANT_JDK" > /dev/null
+          ver="$(java -version 2>&1)"
+          printf '%s\n' "$ver" >&2
+          # Temurin, not another vendor's build.
+          printf '%s\n' "$ver" | grep -qF 'Temurin'
+          # The version itself, not digits anywhere in the output (dates contain "25").
+          case "$WANT_JDK" in
+            *+*) printf '%s\n' "$ver" | grep -qF "build $WANT_JDK" ;;
+            *) printf '%s\n' "$ver" | grep -qE "version \"$WANT_JDK([.\"+]|\$)" ;;
+          esac
           if [ "$WANT_JDK" = "21.0.13+9" ]; then test "$WANT_JDK" = "$ANDROID_JDK"; fi
           test "$(command -v jarsigner)" = "$JAVA_HOME/bin/jarsigner"
           test "$(command -v keytool)" = "$JAVA_HOME/bin/keytool"
       - name: sign-android-aab.sh tests (the JDK's jarsigner and keytool)
         run: VAULT_TEST_REAL_JARSIGNER=1 /bin/bash scripts/test/sign_android_aab_test.sh
       # A German locale (decimal comma, localized messages) where the runner can make one;
-      # a missing locale is a NOTE, not a failure.
+      # a missing locale is a ::notice::, not a failure.
       - name: sign-android-aab.sh tests with LANG=de_DE.UTF-8 (if the runner can generate it)
         run: |
           set -euo pipefail
           if ! locale -a 2> /dev/null | grep -qix 'de_DE\.utf-\?8'; then
             if command -v locale-gen > /dev/null 2>&1; then
-              sudo locale-gen de_DE.UTF-8 > /dev/null 2>&1 || echo "NOTE: locale-gen de_DE.UTF-8 failed"
+              sudo locale-gen de_DE.UTF-8 > /dev/null 2>&1 || echo "::notice::locale-gen de_DE.UTF-8 failed"
             else
-              echo "NOTE: locale-gen is not available"
+              echo "::notice::locale-gen is not available"
             fi
           fi
-          if locale -a 2> /dev/null | grep -qix 'de_DE\.utf-\?8'; then
+          # The locale must be really active (decimal comma), or the run would prove nothing.
+          if locale -a 2> /dev/null | grep -qix 'de_DE\.utf-\?8' \
+            && LC_ALL=de_DE.UTF-8 locale -k decimal_point 2> /dev/null | grep -q '","'; then
             LANG=de_DE.UTF-8 LC_ALL=de_DE.UTF-8 VAULT_TEST_REAL_JARSIGNER=1 /bin/bash scripts/test/sign_android_aab_test.sh
           else
-            echo "NOTE: no de_DE.UTF-8 locale on this runner; the German-locale run is skipped"
+            echo "::notice::no working de_DE.UTF-8 locale on this runner; the German-locale run is skipped"
           fi
 
   # install.ps1 under Windows PowerShell 5.1 and PowerShell 7. Pester is installed from
