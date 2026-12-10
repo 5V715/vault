@@ -75,6 +75,7 @@ expect_fail assert_debug_nsc_loopback_only nsc-debug-no-user-cas.txt 'does not t
 expect_pass assert_dex_has_debug_only_code dex-debug.bin
 expect_fail assert_dex_has_debug_only_code dex-release.bin "no 'Import a CA certificate'"
 expect_fail assert_dex_has_debug_only_code dex-debug-no-hook.bin "no 'replacePairingForTest'"
+expect_fail assert_dex_has_debug_only_code dex-debug-no-lnp.bin "no 'Local network access is off'"
 expect_pass assert_dex_lacks_debug_only_code dex-release.bin
 expect_fail assert_dex_lacks_debug_only_code dex-debug.bin "contains debug-only code \\('Import a CA certificate'\\)"
 expect_fail assert_dex_lacks_debug_only_code dex-release-ca-file.bin "contains debug-only code \\('debug-extra-ca.sealed'\\)"

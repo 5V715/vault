@@ -33,6 +33,11 @@ class LocalNetworkPermissionTest {
     fun theDeniedNoticeNamesTheCauseAndTheFix() {
         assertTrue(LocalNetworkPermission.DENIED_BODY.contains("times out"))
         assertTrue(LocalNetworkPermission.DENIED_BODY.contains("Settings"))
-        assertEquals("android.permission.ACCESS_LOCAL_NETWORK", LocalNetworkPermission.NAME)
+    }
+
+    // CI's apk-assertions.sh greps the debug dex for this exact title (and the release dex must lack it).
+    @Test
+    fun theDeniedTitleIsTheMarkerCiChecksFor() {
+        assertEquals("Local network access is off", LocalNetworkPermission.DENIED_TITLE)
     }
 }

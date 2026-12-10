@@ -25,7 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /**
  * Debug builds only (src/release has a stub that declares and does nothing): on
@@ -49,11 +49,11 @@ object DebugLocalNetwork {
         val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { state = current() }
 
         // Back from the system settings (or the dialog): re-read the permission.
-        val owner = context as? LifecycleOwner
+        val owner = LocalLifecycleOwner.current
         DisposableEffect(owner) {
             val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) state = current() }
-            owner?.lifecycle?.addObserver(observer)
-            onDispose { owner?.lifecycle?.removeObserver(observer) }
+            owner.lifecycle.addObserver(observer)
+            onDispose { owner.lifecycle.removeObserver(observer) }
         }
         LaunchedEffect(Unit) {
             if (LocalNetworkPermission.shouldAskAtStart(state, askedThisProcess)) {
