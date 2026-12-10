@@ -156,11 +156,13 @@ manifest_permissions() {
       print (cur == "permission" ? "declares" : "uses"), quoted(attr_val($0)) }' "$1"
 }
 
-assert_release_permissions() {
-  local dump=$1 label=$2 lines pkg want got
-  lines="$(manifest_permissions "$dump")"
+# The allowlist check, over "<element> <name>" / "package <name>" lines (see
+# manifest_permissions): shared by the APK (aapt2 dump xmltree) and the AAB (bundletool
+# dump manifest, assert_release_permissions_xml).
+check_release_permission_lines() {
+  local lines=$1 label=$2 pkg want got kind
   pkg="$(awk '$1 == "package" { print $2; exit }' <<<"$lines")"
-  [ -n "$pkg" ] || fail "$label: no package attribute in the manifest dump (aapt2 output format changed?)"
+  [ -n "$pkg" ] || fail "$label: no package attribute in the manifest dump (aapt2 or bundletool output format changed?)"
   for kind in uses declares; do
     if [ "$kind" = uses ]; then
       want="$(printf '%s\n' "${RELEASE_USES_PERMISSIONS[@]}")"
@@ -173,6 +175,27 @@ assert_release_permissions() {
       fail "$label: permissions ($kind) differ from the allowlist in apk-assertions.sh; not allowed: $(comm -13 <(echo "$want") <(echo "$got") | tr '\n' ' ')missing: $(comm -23 <(echo "$want") <(echo "$got") | tr '\n' ' ')(all: $(echo "$got" | tr '\n' ' '))"
     fi
   done
+}
+
+assert_release_permissions() {
+  check_release_permission_lines "$(manifest_permissions "$1")" "$2"
+}
+
+# The same lines from `bundletool dump manifest` (the bundle's manifest as XML): the
+# package attribute of <manifest>, and the android:name of every <uses-permission>,
+# <uses-permission-sdk-23> and <permission> start tag.
+manifest_permissions_xml() {
+  local flat
+  flat="$(tr '\n\t' '  ' < "$1")"
+  grep -oE '<manifest[ ][^>]*>' <<<"$flat" | head -n 1 |
+    sed -nE 's/^<manifest[ ](.*[ ])?package="([^"]*)".*/package \2/p'
+  grep -oE '<(uses-permission|uses-permission-sdk-23|permission)[ ][^>]*>' <<<"$flat" |
+    sed -nE 's/^<(uses-permission|uses-permission-sdk-23|permission)[ ](.*[ ])?android:name="([^"]*)".*/\1 \3/p' |
+    sed -E 's/^permission /declares /; s/^uses-permission(-sdk-23)? /uses /'
+}
+
+assert_release_permissions_xml() {
+  check_release_permission_lines "$(manifest_permissions_xml "$1")" "$2"
 }
 
 # The debug APK declares the Android 17 local network permission (src/debug manifest:

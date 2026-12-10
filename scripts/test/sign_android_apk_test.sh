@@ -104,9 +104,19 @@ fake() {
 }
 # fake_apk <id> <versionName> [versionCode]: an unsigned APK as the fake aapt2 reads it
 # (versionCode: by default the one scripts/lib/version.sh derives from versionName).
+# No fallback code when version.sh refuses the version: the helper fails (and marks the run
+# failed, as it is often called in a subshell), so no test passes on a made-up versionCode.
+fake_apk_failed="$tmp/fake_apk_failed"
 fake_apk() {
-  printf 'FAKE-APK package=%s versionName=%s versionCode=%s\nunsigned apk\n' "$1" "$2" \
-    "${3:-$("$scripts/lib/version.sh" code "$2" 2> /dev/null || echo 1)}"
+  local c="${3:-}"
+  if [ -z "$c" ]; then
+    c="$("$scripts/lib/version.sh" code "$2" 2> /dev/null)" || {
+      echo "FAIL fake_apk: scripts/lib/version.sh refuses '$2'" >&2
+      : > "$fake_apk_failed"
+      return 1
+    }
+  fi
+  printf 'FAKE-APK package=%s versionName=%s versionCode=%s\nunsigned apk\n' "$1" "$2" "$c"
 }
 # attest <fake> <file> [ref] [source-commit] [san]: an attestation as release.yml makes it
 # (fake gh's store): certificate SAN, source ref, source commit.
@@ -133,7 +143,7 @@ run() {
   out="$(printf '%s\n' "$input" | env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
     APKSIGNER="$apksigner" AAPT2="$aapt2" ZIPALIGN="$zipalign" ${schemes:+VAULT_FAKE_APKSIGNER_SCHEMES="$schemes"} \
     ${fail_upload:+VAULT_FAKE_GH_FAIL_UPLOAD="$fail_upload"} \
-    "$BASH" "$r/scripts/$script" "$@" 2>&1)" || rc=$?
+    "$BASH" "${via:-$r/scripts/$script}" "$@" 2>&1)" || rc=$?
 }
 sign_apk() { local n="$1" r="$2" f="$3"; shift 3; run "$n" "$r" "$f" sign-android-apk.sh "$pass" "$@"; }
 
@@ -190,6 +200,31 @@ apk_happy_path_then_sign_release() {
   check "the signature covers the published SHA256SUMS" ssh-keygen -Y verify -f "$r/keys/allowed_signers" \
     -I release@vault -n vault-release -s "$f/releases/$tag/SHA256SUMS.sig" -q < "$f/releases/$tag/SHA256SUMS"
   check "which lists the signed APK" grep -qE "  $signed\$" "$f/releases/$tag/SHA256SUMS"
+}
+
+apk_fake_helper_has_no_fallback_code() {
+  local o
+  o="$(fake_apk_failed="$tmp/m2" fake_apk dev.silas.vault not-a-version 2> /dev/null)" && rc=0 || rc=$?
+  out="$o"
+  check "fake_apk with a version version.sh refuses: fails" failed
+  check "fake_apk with a version version.sh refuses: prints no APK" test -z "$o"
+  check "fake_apk with a version version.sh refuses: marks the run failed" test -e "$tmp/m2"
+  o="$(fake_apk dev.silas.vault 1.3.0)" && rc=0 || rc=$?
+  out="$o"
+  check "fake_apk with a valid version: versionCode is the derived one" says "versionCode=1030099"
+}
+
+# Run through (a chain of) symlinks, the repository root is the clone the script lives in.
+apk_works_through_symlinks() {
+  local r f
+  r="$(repo linked)"; f="$(fake linked)"
+  mkdir -p "$tmp/linked/links/bin" "$tmp/linked/links/etc"
+  ln -s "$r/scripts/sign-android-apk.sh" "$tmp/linked/links/etc/real.sh"
+  ln -s ../etc/real.sh "$tmp/linked/links/bin/sign-android-apk.sh" # a relative link to a link
+  via="$tmp/linked/links/bin/sign-android-apk.sh" sign_apk linked "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "via symlinks: exits 0" succeeded
+  check "via symlinks: uploads the signed APK" test -s "$f/releases/$tag/$signed"
+  check "via symlinks: signed with the pinned certificate" signed_apk_cert_is "$f" "$pin"
 }
 
 # Signs the draft's unsigned APK with another keystore, as an attacker with their own key
@@ -564,7 +599,7 @@ apk_validates_arguments() {
   check "no keystore: talks to nothing" test ! -s "$log"
 }
 
-all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
+all="apk_happy_path_then_sign_release apk_fake_helper_has_no_fallback_code apk_works_through_symlinks apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
 apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_refuses_wrong_version_code apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
@@ -575,4 +610,5 @@ for t in "$@"; do
   echo "$t"
   "$t"
 done
+if [ -e "$fake_apk_failed" ]; then echo "FAIL a fake_apk call failed (see above)"; fails=$((fails + 1)); fi
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

@@ -8,13 +8,19 @@ the JARs the fake jarsigner (same directory) signs.
     certificate's "SHA256:" fingerprint (upper-case hex, colon-separated).
 -printcert -rfc -jarfile JAR
     the same, each certificate as a PEM-style block with CR LF line ends (as JDK 25).
+-printcert -file PEM
+    the report for the one certificate in PEM (the fake's "FAKE-CERT <hex>" line).
 -importcert -noprompt -keystore K -storetype PKCS12 -storepass P -alias A -file F
     writes K holding F's certificate.
+
+Environment: VAULT_FAKE_KEYTOOL_RFC_CERT=<64 hex>: -printcert -rfc prints that certificate
+instead of the one in the JAR.
 
 Leading -J options are taken as the real keytool takes them; the report's language is the
 last -J-Duser.language=..., German without one (as on a JDK whose locale is German), so a
 caller that does not force English output reads "Signaturgeber #1:".
 """
+import os
 import re
 import sys
 import zipfile
@@ -43,8 +49,18 @@ def main():
                   f"{fps}:\n\t SHA1: 00:11\n\t SHA256: {fp}\n"
                   "Signature algorithm name: SHA384withRSA\n")
         return
+    if a[:2] == ["-printcert", "-file"] and len(a) == 3:
+        with open(a[2], encoding="utf-8") as f:
+            found = re.findall(r"^FAKE-CERT ([0-9a-f]{64})\r?$", f.read(), re.MULTILINE)
+        if len(found) != 1:
+            sys.exit("keytool error: java.lang.Exception: Input not an X.509 certificate")
+        fp = ":".join(found[0][j:j + 2] for j in range(0, 64, 2)).upper()
+        print(f"Owner: CN=fake\nIssuer: CN=fake\n{fps}:\n\t SHA1: 00:11\n\t SHA256: {fp}\n"
+              "Signature algorithm name: SHA384withRSA\n")
+        return
     if a[:3] == ["-printcert", "-rfc", "-jarfile"] and len(a) == 4:
         for i, c in enumerate(certs(a[3]), 1):
+            c = os.environ.get("VAULT_FAKE_KEYTOOL_RFC_CERT") or c
             # The PEM lines end in CR LF, as JDK 25's keytool writes them (17, 21: LF).
             print(f"{signer} #{i}:\n\n{certificate} #1:\n"
                   f"-----BEGIN CERTIFICATE-----\r\nFAKE-CERT {c}\r\n-----END CERTIFICATE-----\r\n")

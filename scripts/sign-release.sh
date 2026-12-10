@@ -41,7 +41,20 @@ case "$0" in
   */*) ;;
   *) die "run this script by its path (e.g. scripts/sign-release.sh), not by bare name" ;;
 esac
-root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
+# A symlink to the script (e.g. in ~/bin) is followed to the real file first, so the root is
+# the clone the script lives in, not the directory of the link.
+self="$0"
+hops=0
+while [ -L "$self" ] && [ "$hops" -lt 40 ]; do
+  hops=$((hops + 1))
+  link="$(readlink -- "$self")" || die "cannot read the symlink $self"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname -- "$self")/$link" ;;
+  esac
+done
+[ ! -L "$self" ] || die "too many levels of symbolic links: $0"
+root="$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
 if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"

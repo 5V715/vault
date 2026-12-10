@@ -68,7 +68,7 @@ run() {
   rc=0
   out="$(printf '%s\n' "$answer" | env PATH="$shim:$PATH" VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" \
     APKSIGNER="$scripts/test/fake-apksigner/apksigner" AAPT2="$scripts/test/fake-android-tools/aapt2" \
-    ${auth_fail:+VAULT_FAKE_GH_AUTH_FAIL=1} "$BASH" "$r/scripts/sign-release.sh" "$@" 2>&1)" || rc=$?
+    ${auth_fail:+VAULT_FAKE_GH_AUTH_FAIL=1} "$BASH" "${via:-$r/scripts/sign-release.sh}" "$@" 2>&1)" || rc=$?
 }
 
 check() {
@@ -115,6 +115,19 @@ sign_happy_path() {
   check "publishes the release" published "$f"
   check "never prints the private key" no_key_material
   check "uploads before publishing" test "$(grep -E $'^release\t(upload|edit)' "$log" | cut -f2 | tr '\n' ' ')" = "upload edit "
+}
+
+# Run through (a chain of) symlinks, the repository root is the clone the script lives in.
+sign_works_through_symlinks() {
+  local r f
+  r="$(repo linked)"; f="$(fake linked)"
+  mkdir -p "$tmp/linked/links/bin" "$tmp/linked/links/etc"
+  ln -s "$r/scripts/sign-release.sh" "$tmp/linked/links/etc/real.sh"
+  ln -s ../etc/real.sh "$tmp/linked/links/bin/sign-release.sh" # a relative link to a link
+  via="$tmp/linked/links/bin/sign-release.sh" run linked "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "via symlinks: exits 0" succeeded
+  check "via symlinks: publishes the release" published "$f"
+  check "via symlinks: uploads a signature valid under keys/allowed_signers" valid_sig "$f" "$r"
 }
 
 sign_aborts_without_confirmation() {
@@ -355,7 +368,7 @@ sign_validates_arguments() {
   check "no key: talks to nothing" test ! -s "$log"
 }
 
-all="sign_happy_path sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
+all="sign_happy_path sign_works_through_symlinks sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
 sign_refuses_key_inside_repo sign_refuses_wrong_key sign_refuses_placeholder_trust_root
 sign_refuses_unexpected_sums sign_requires_signed_apk sign_requires_unsigned_aab sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_ignores_planted_scripts sign_validates_arguments"
 # shellcheck disable=SC2086 # word list

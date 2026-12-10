@@ -60,8 +60,8 @@ jar="$tmp/offline/bundletool-all-1.18.3.jar"
 echo "fake bundletool" > "$jar"
 jar_pin="$(sha256_file "$jar")  bundletool-all-1.18.3.jar"
 
-# make_aab <out> <package> <versionName> <versionCode> [signed]: a bundle (ZIP) as the fake
-# bundletool reads it; "signed" adds a JAR signature block.
+# make_aab <out> <package> <versionName> <versionCode> [signed|sig]: a bundle (ZIP) as the fake
+# bundletool reads it; "signed" adds a JAR signature block, "sig" a META-INF/SIG-* entry.
 make_aab() {
   python3 -I -c '
 import sys, zipfile
@@ -74,7 +74,9 @@ with zipfile.ZipFile(out, "w") as z:
         f"android:versionCode=\"{code}\" android:versionName=\"{name}\" package=\"{pkg}\">\n"
         "  <application/>\n</manifest>\n")
     z.writestr("base/dex/classes.dex", "dex")
-    if len(sys.argv) > 5:
+    if len(sys.argv) > 5 and sys.argv[5] == "sig":
+        z.writestr("META-INF/SIG-UPLOAD", "x")  # a signature block named SIG-*
+    elif len(sys.argv) > 5:
         z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
         z.writestr("META-INF/CERT.SF", "Signature-Version: 1.0\n")
         z.writestr("META-INF/CERT.RSA", "FAKE-CERT " + "0" * 64 + "\n")
@@ -147,7 +149,7 @@ run() {
     VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" VAULT_FAKE_JARSIGNER_LOG="$jlog" \
     JARSIGNER="$jarsigner" KEYTOOL="$keytool" JAVA="$java" BUNDLETOOL_JAR="$jar" \
     ${jdk_opts:+JAVA_TOOL_OPTIONS="$jdk_opts" LANG=de_DE.UTF-8} \
-    "$BASH" "$r/scripts/sign-android-aab.sh" "$@" 2>&1)" || rc=$?
+    "$BASH" "${via:-$r/scripts/sign-android-aab.sh}" "$@" 2>&1)" || rc=$?
 }
 
 check() {
@@ -220,6 +222,19 @@ happy_path() {
     run happy "$r" "$f" "$tag" "$tmp/offline/upload.p12" mykey
     check "alias argument: passed to jarsigner" grep -qE $'\tmykey$' "$jlog"
   fi
+}
+
+# Run through (a chain of) symlinks, the repository root is the clone the script lives in.
+works_through_symlinks() {
+  local r f w
+  r="$(repo linked)"; f="$(fake linked)"; w="$tmp/linked/work"
+  mkdir -p "$tmp/linked/links/bin" "$tmp/linked/links/etc"
+  ln -s "$r/scripts/sign-android-aab.sh" "$tmp/linked/links/etc/real.sh"
+  ln -s ../etc/real.sh "$tmp/linked/links/bin/sign-android-aab.sh" # a relative link to a link
+  via="$tmp/linked/links/bin/sign-android-aab.sh" run linked "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "via symlinks: exits 0" succeeded
+  check "via symlinks: writes $play" test -s "$w/$play"
+  check "via symlinks: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
 }
 
 placeholder_pin() {
@@ -426,6 +441,64 @@ already_signed_input() {
   check "writes nothing" no_output presigned
 }
 
+# META-INF/SIG-* is a JAR signature block too (any name): the bundle counts as signed.
+sig_entry_is_signed() {
+  local r f
+  r="$(repo sigentry)"; f="$(fake sigentry)"
+  make_aab "$tmp/sigentry/x.aab" dev.silas.vault "$version" "$code" sig
+  replace_aab "$f" "$tmp/sigentry/x.aab"
+  run sigentry "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "META-INF/SIG-*: fails" failed
+  check "META-INF/SIG-*: says it is already signed" says "already signed"
+  check "META-INF/SIG-*: names the entry" says "META-INF/SIG-UPLOAD"
+  check "META-INF/SIG-*: never signs" never_signed
+  check "META-INF/SIG-*: writes nothing" no_output sigentry
+}
+
+# The certificate imported into the truststore is re-hashed: when the PEM extracted from the
+# signed bundle is not the pinned certificate, nothing is written (fake keytool only: it can
+# print another certificate for -printcert -rfc).
+truststore_certificate_is_the_pin() {
+  local r f w
+  if [ "$real" = 1 ]; then echo "  NOTE: needs the fake keytool; skipped with the real JDK"; return; fi
+  r="$(repo pemhash)"; f="$(fake pemhash)"; w="$tmp/pemhash/work"
+  VAULT_FAKE_KEYTOOL_RFC_CERT="$other_pin" run pemhash "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "other certificate in the PEM: fails" failed
+  check "other certificate in the PEM: says the extracted certificate is not the pin" says "extracted for the truststore has SHA-256 '$other_pin', not the pinned $pin"
+  check "other certificate in the PEM: writes nothing" no_output pemhash
+  run pemhash "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "the pinned certificate in the PEM: exits 0" succeeded
+  check "the pinned certificate in the PEM: writes $play" test -s "$w/$play"
+}
+
+# The output is published with an atomic no-clobber link, not mv -n: a file that appears
+# while the owner types the password is never replaced, even where mv would replace it (the
+# mv shim drops -n and replaces, as a check-then-rename mv -n loses a race), and a failing
+# link is reported (fake jarsigner only: it creates the intruding file).
+publish_never_clobbers() {
+  local r f w sh
+  if [ "$real" = 1 ]; then echo "  NOTE: needs the fake jarsigner; skipped with the real JDK"; return; fi
+  r="$(repo race)"; f="$(fake race)"; w="$tmp/race/work"; sh="$tmp/race/shim"
+  mkdir -p "$sh"
+  printf '#!/bin/sh\nfor a; do shift; [ "$a" = -n ] || set -- "$@" "$a"; done\nexec /bin/mv -f "$@"\n' > "$sh/mv"
+  chmod +x "$sh/mv"
+  PATH="$sh:$PATH" VAULT_FAKE_JARSIGNER_CREATE="$w/$play" run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "output appears while signing: fails" failed
+  check "output appears while signing: says so" says "appeared meanwhile"
+  check "output appears while signing: the file is left as it was" test "$(cat "$w/$play")" = intruder
+  check "output appears while signing: no partial file is left" test "$(ls -A "$w")" = "$play"
+  check "output appears while signing: uploads nothing" no_upload
+  # The link cannot be made: reported, nothing written.
+  rm -f "$w/$play"
+  printf '#!/bin/sh\necho "ln: cannot create hard link: Operation not permitted" >&2\nexit 1\n' > "$sh/ln"
+  chmod +x "$sh/ln"
+  PATH="$sh:$PATH" run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "link fails: fails" failed
+  check "link fails: names the problem" says "could not create $w/$play"
+  check "link fails: shows the system's error" says "Operation not permitted"
+  check "link fails: writes nothing" no_output race
+}
+
 invalid_tag() {
   local r f t
   r="$(repo badtag)"; f="$(fake badtag)"
@@ -483,9 +556,9 @@ german_jdk() {
   fi
 }
 
-all="happy_path placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
+all="happy_path works_through_symlinks placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
 wrong_identity wrong_source_digest moved_remote_tag hash_mismatch wrong_package wrong_version_code
-already_signed_input invalid_tag published_release_ok german_jdk"
+already_signed_input sig_entry_is_signed truststore_certificate_is_the_pin publish_never_clobbers invalid_tag published_release_ok german_jdk"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

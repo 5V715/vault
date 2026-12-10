@@ -20,6 +20,8 @@ is the last -J-Duser.language=..., German without one ("JAR-Datei verifiziert.",
 JDK whose locale is German).
 
 Environment: VAULT_FAKE_JARSIGNER_LOG: every invocation is appended (tab-joined).
+VAULT_FAKE_JARSIGNER_CREATE=<path>: signing also creates that file ("intruder"), as another
+process writing the output while the owner is typing the password would.
 """
 import hashlib
 import os
@@ -81,6 +83,10 @@ def main():
         z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: fake\n")
         z.writestr(f"META-INF/{base}.SF", "Signature-Version: 1.0\n")
         z.writestr(f"META-INF/{base}.RSA", f"FAKE-CERT {cert}\n")
+    create = os.environ.get("VAULT_FAKE_JARSIGNER_CREATE")
+    if create:
+        with open(create, "w", encoding="utf-8") as f:
+            f.write("intruder\n")
     print("jar signed.")
 
 
