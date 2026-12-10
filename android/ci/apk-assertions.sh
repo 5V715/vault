@@ -183,19 +183,36 @@ assert_release_permissions() {
 
 # The same lines from `bundletool dump manifest` (the bundle's manifest as XML): the
 # package attribute of <manifest>, and the android:name of every <uses-permission>,
-# <uses-permission-sdk-23> and <permission> start tag.
+# <uses-permission-sdk-23> and <permission> start tag. This is not an XML parser, so it is
+# fail-closed: CR is blank, every start tag of any <uses-permission...> or <permission>
+# element is counted (also unknown variants such as uses-permission-sdk-m), and the function
+# fails unless each one yielded exactly one android:name="..." (double quotes, the prefix
+# android: and no ">" in an earlier attribute, as bundletool prints them). Single quotes,
+# spaces around "=", another prefix, a missing name and the like are refused, not skipped.
 manifest_permissions_xml() {
-  local flat
-  flat="$(tr '\n\t' '  ' < "$1")"
-  grep -oE '<manifest[ ][^>]*>' <<<"$flat" | head -n 1 |
-    sed -nE 's/^<manifest[ ](.*[ ])?package="([^"]*)".*/package \2/p'
-  grep -oE '<(uses-permission|uses-permission-sdk-23|permission)[ ][^>]*>' <<<"$flat" |
-    sed -nE 's/^<(uses-permission|uses-permission-sdk-23|permission)[ ](.*[ ])?android:name="([^"]*)".*/\1 \3/p' |
-    sed -E 's/^permission /declares /; s/^uses-permission(-sdk-23)? /uses /'
+  local flat tags want_n got
+  flat="$(tr '\r\n\t' '   ' < "$1")"
+  want_n="$(grep -oE '<(uses-permission[-A-Za-z0-9_]*|permission)[[:space:]/>]' <<<"$flat" | wc -l | tr -d ' ')"
+  grep -oE '<manifest[[:space:]][^>]*>' <<<"$flat" | head -n 1 |
+    sed -nE 's/^<manifest[[:space:]](.*[[:space:]])?package="([^"]*)".*/package \2/p'
+  tags="$(grep -oE '<(uses-permission|uses-permission-sdk-23|permission)[[:space:]][^>]*>' <<<"$flat" || true)"
+  # (a tag naming itself twice is refused too: it is not counted as readable)
+  got="$(
+    { grep -vE 'android:name.*android:name' <<<"$tags" || true; } |
+    sed -nE 's/^<(uses-permission|uses-permission-sdk-23|permission)[[:space:]](.*[[:space:]])?android:name="([^"]*)".*$/\1 \3/p')"
+  if [ "$(grep -c . <<<"$got" || true)" != "$want_n" ]; then
+    echo "permission-parse-error: $want_n permission start tags, $(grep -c . <<<"$got" || true) readable android:name values" >&2
+    return 1
+  fi
+  [ -z "$got" ] || sed -E 's/^permission /declares /; s/^uses-permission(-sdk-23)? /uses /' <<<"$got"
 }
 
 assert_release_permissions_xml() {
-  check_release_permission_lines "$(manifest_permissions_xml "$1")" "$2"
+  local lines
+  lines="$(manifest_permissions_xml "$1" 2> "${TMPDIR:-/tmp}/perm-parse.$$")" ||
+    { lines="$(cat "${TMPDIR:-/tmp}/perm-parse.$$")"; rm -f "${TMPDIR:-/tmp}/perm-parse.$$"; fail "$2: cannot read the permissions of the manifest dump reliably (${lines#permission-parse-error: }); refusing"; }
+  rm -f "${TMPDIR:-/tmp}/perm-parse.$$"
+  check_release_permission_lines "$lines" "$2"
 }
 
 # The debug APK declares the Android 17 local network permission (src/debug manifest:

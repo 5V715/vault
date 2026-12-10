@@ -20,8 +20,10 @@ is the last -J-Duser.language=..., German without one ("JAR-Datei verifiziert.",
 JDK whose locale is German).
 
 Environment: VAULT_FAKE_JARSIGNER_LOG: every invocation is appended (tab-joined).
-VAULT_FAKE_JARSIGNER_CREATE=<path>: signing also creates that file ("intruder"), as another
-process writing the output while the owner is typing the password would.
+VAULT_FAKE_JARSIGNER_CREATE=<path>: signing also creates <path>, as another process writing the
+output while the owner is typing the password would: a file holding "intruder" (default), or with
+VAULT_FAKE_JARSIGNER_CREATE_KIND=symlink a dangling symlink (to <path>.missing), =devnull a
+symlink to /dev/null, =dir a directory, =dirlink a symlink to the directory <path>.dir (made).
 """
 import hashlib
 import os
@@ -85,8 +87,19 @@ def main():
         z.writestr(f"META-INF/{base}.RSA", f"FAKE-CERT {cert}\n")
     create = os.environ.get("VAULT_FAKE_JARSIGNER_CREATE")
     if create:
-        with open(create, "w", encoding="utf-8") as f:
-            f.write("intruder\n")
+        kind = os.environ.get("VAULT_FAKE_JARSIGNER_CREATE_KIND", "file")
+        if kind == "symlink":
+            os.symlink(create + ".missing", create)
+        elif kind == "devnull":
+            os.symlink("/dev/null", create)
+        elif kind == "dir":
+            os.mkdir(create)
+        elif kind == "dirlink":
+            os.mkdir(create + ".dir")
+            os.symlink(create + ".dir", create)
+        else:
+            with open(create, "w", encoding="utf-8") as f:
+                f.write("intruder\n")
     print("jar signed.")
 
 

@@ -235,6 +235,19 @@ works_through_symlinks() {
   check "via symlinks: exits 0" succeeded
   check "via symlinks: writes $play" test -s "$w/$play"
   check "via symlinks: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
+  # A directory on the link path is itself a symlink and the link target has "..": the real
+  # parent is meant (as the kernel resolves it), never the textual one, where a planted tree is.
+  r="$(repo linkedp)"
+  mkdir -p "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/vault/scripts/lib"
+  ln -s "$r" "$tmp/linked/p/real/tools/vault"
+  ln -s ../vault/scripts/sign-android-aab.sh "$tmp/linked/p/real/tools/bin/s.sh"
+  ln -s "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/bin"
+  printf '#!/bin/sh\ntouch "%s"\nexit 0\n' "$tmp/linked/p/used" > "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  chmod +x "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  f="$(fake linkedp)"; mkdir -p "$tmp/linkedp/work"
+  via="$tmp/linked/p/home/bin/s.sh" run linkedp "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "symlinked directory, ..: exits 0 (the real root)" succeeded
+  check "symlinked directory, ..: the planted tree never ran" test ! -e "$tmp/linked/p/used"
 }
 
 placeholder_pin() {
@@ -471,32 +484,45 @@ truststore_certificate_is_the_pin() {
   check "the pinned certificate in the PEM: writes $play" test -s "$w/$play"
 }
 
-# The output is published with an atomic no-clobber link, not mv -n: a file that appears
-# while the owner types the password is never replaced, even where mv would replace it (the
-# mv shim drops -n and replaces, as a check-then-rename mv -n loses a race), and a failing
-# link is reported (fake jarsigner only: it creates the intruding file).
+# The output is created with noclobber (O_EXCL), not mv -n or ln: whatever appears under the
+# output's name while the owner types the password is never replaced or written through
+# (file, dangling symlink, symlink to /dev/null, directory, symlink to a directory), even
+# where mv would replace it (the mv shim drops -n and replaces, as a check-then-rename mv -n
+# loses a race). No hard links are needed (FAT32/exFAT media): an ln that always fails
+# changes nothing. Fake jarsigner only (it creates the intruder).
 publish_never_clobbers() {
-  local r f w sh
+  local r f w sh kind
   if [ "$real" = 1 ]; then echo "  NOTE: needs the fake jarsigner; skipped with the real JDK"; return; fi
   r="$(repo race)"; f="$(fake race)"; w="$tmp/race/work"; sh="$tmp/race/shim"
   mkdir -p "$sh"
   printf '#!/bin/sh\nfor a; do shift; [ "$a" = -n ] || set -- "$@" "$a"; done\nexec /bin/mv -f "$@"\n' > "$sh/mv"
   chmod +x "$sh/mv"
-  PATH="$sh:$PATH" VAULT_FAKE_JARSIGNER_CREATE="$w/$play" run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
-  check "output appears while signing: fails" failed
-  check "output appears while signing: says so" says "appeared meanwhile"
-  check "output appears while signing: the file is left as it was" test "$(cat "$w/$play")" = intruder
-  check "output appears while signing: no partial file is left" test "$(ls -A "$w")" = "$play"
-  check "output appears while signing: uploads nothing" no_upload
-  # The link cannot be made: reported, nothing written.
-  rm -f "$w/$play"
   printf '#!/bin/sh\necho "ln: cannot create hard link: Operation not permitted" >&2\nexit 1\n' > "$sh/ln"
   chmod +x "$sh/ln"
+  for kind in file symlink devnull dir dirlink; do
+    rm -rf "$w"; mkdir -p "$w"
+    PATH="$sh:$PATH" VAULT_FAKE_JARSIGNER_CREATE="$w/$play" VAULT_FAKE_JARSIGNER_CREATE_KIND="$kind" \
+      run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+    check "$kind appears while signing: fails" failed
+    check "$kind appears while signing: says so" says "appeared meanwhile"
+    check "$kind appears while signing: uploads nothing" no_upload
+    check "$kind appears while signing: nothing but the intruder is left" test "$(find "$w" -mindepth 1 -maxdepth 1 ! -name '*.dir' | sed 's#.*/##' | tr '\n' ' ')" = "$play "
+    case "$kind" in
+      file) check "file appears while signing: left as it was" test "$(cat "$w/$play")" = intruder ;;
+      symlink) check "symlink appears while signing: still dangling, its target not created" bash -c '[ -L "$1" ] && [ ! -e "$1.missing" ] && [ "$(readlink "$1")" = "$1.missing" ]' _ "$w/$play" ;;
+      devnull) check "devnull link appears while signing: still the link, /dev/null is no regular file" bash -c '[ "$(readlink "$1")" = /dev/null ] && [ -c /dev/null ]' _ "$w/$play" ;;
+      dir) check "directory appears while signing: empty" test -z "$(ls -A "$w/$play")" ;;
+      dirlink) check "directory link appears while signing: the directory is empty" test -z "$(ls -A "$w/$play.dir")" ;;
+    esac
+  done
+  # No hard links (ln always fails: FAT32/exFAT): it publishes all the same.
+  rm -rf "$w"; mkdir -p "$w"
   PATH="$sh:$PATH" run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
-  check "link fails: fails" failed
-  check "link fails: names the problem" says "could not create $w/$play"
-  check "link fails: shows the system's error" says "Operation not permitted"
-  check "link fails: writes nothing" no_output race
+  check "ln always fails: exits 0" succeeded
+  check "ln always fails: writes $play" test -s "$w/$play"
+  check "ln always fails: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
+  check "ln always fails: leaves nothing else" test "$(ls -A "$w")" = "$play"
+  check "ln always fails: prints the file's SHA-256" says "$(sha256_file "$w/$play")"
 }
 
 invalid_tag() {

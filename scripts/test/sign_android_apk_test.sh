@@ -225,6 +225,19 @@ apk_works_through_symlinks() {
   check "via symlinks: exits 0" succeeded
   check "via symlinks: uploads the signed APK" test -s "$f/releases/$tag/$signed"
   check "via symlinks: signed with the pinned certificate" signed_apk_cert_is "$f" "$pin"
+  # A directory on the link path is itself a symlink and the link target has "..": the real
+  # parent is meant (as the kernel resolves it), never the textual one, where a planted tree is.
+  r="$(repo linkedp)"
+  mkdir -p "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/vault/scripts/lib"
+  ln -s "$r" "$tmp/linked/p/real/tools/vault"
+  ln -s ../vault/scripts/sign-android-apk.sh "$tmp/linked/p/real/tools/bin/s.sh"
+  ln -s "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/bin"
+  printf '#!/bin/sh\ntouch "%s"\nexit 0\n' "$tmp/linked/p/used" > "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  chmod +x "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  f="$(fake linkedp)"
+  via="$tmp/linked/p/home/bin/s.sh" sign_apk linkedp "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "symlinked directory, ..: exits 0 (the real root)" succeeded
+  check "symlinked directory, ..: the planted tree never ran" test ! -e "$tmp/linked/p/used"
 }
 
 # Signs the draft's unsigned APK with another keystore, as an attacker with their own key

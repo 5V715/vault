@@ -128,6 +128,19 @@ sign_works_through_symlinks() {
   check "via symlinks: exits 0" succeeded
   check "via symlinks: publishes the release" published "$f"
   check "via symlinks: uploads a signature valid under keys/allowed_signers" valid_sig "$f" "$r"
+  # A directory on the link path is itself a symlink and the link target has "..": the real
+  # parent is meant (as the kernel resolves it), never the textual one, where a planted tree is.
+  r="$(repo linkedp)"
+  mkdir -p "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/vault/scripts/lib"
+  ln -s "$r" "$tmp/linked/p/real/tools/vault"
+  ln -s ../vault/scripts/sign-release.sh "$tmp/linked/p/real/tools/bin/s.sh"
+  ln -s "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/bin"
+  printf '#!/bin/sh\ntouch "%s"\nexit 0\n' "$tmp/linked/p/used" > "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  chmod +x "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  f="$(fake linkedp)"
+  via="$tmp/linked/p/home/bin/s.sh" run linkedp "$r" "$f" y "$tag" "$tmp/offline/release"
+  check "symlinked directory, ..: exits 0 (the real root)" succeeded
+  check "symlinked directory, ..: the planted tree never ran" test ! -e "$tmp/linked/p/used"
 }
 
 sign_aborts_without_confirmation() {

@@ -80,19 +80,24 @@ case "$0" in
   *) die "run this script by its path (e.g. scripts/sign-android-aab.sh), not by bare name" ;;
 esac
 # A symlink to the script (e.g. in ~/bin) is followed to the real file first, so the root is
-# the clone the script lives in, not the directory of the link.
+# the clone the script lives in, not the directory of the link. Every directory on the way is
+# resolved physically (cd -P): a ".." after a symlinked directory means the real parent, as
+# the kernel resolves it, never the textual one. Plain readlink (no -f: macOS).
 self="$0"
 hops=0
-while [ -L "$self" ] && [ "$hops" -lt 40 ]; do
+while [ "$hops" -lt 40 ]; do
+  self_dir="$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd -P)" || die "cannot resolve the directory of $self"
+  self="$self_dir/$(basename -- "$self")"
+  [ -L "$self" ] || break
   hops=$((hops + 1))
   link="$(readlink -- "$self")" || die "cannot read the symlink $self"
   case "$link" in
     /*) self="$link" ;;
-    *) self="$(dirname -- "$self")/$link" ;;
+    *) self="$self_dir/$link" ;;
   esac
 done
 [ ! -L "$self" ] || die "too many levels of symbolic links: $0"
-root="$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)" || die "cannot find the repository root"
+root="$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
 if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
@@ -185,9 +190,11 @@ done
 # Everything from here on happens in a private temporary directory, removed on exit.
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vault-aab.XXXXXX")"
 part=""
+made="" # the output, while this run has created it but not finished it
 cleanup() {
   rm -rf "$tmp"
   if [ -n "$part" ]; then rm -f "$part"; fi
+  if [ -n "$made" ] && [ -f "$made" ] && [ ! -L "$made" ]; then rm -f "$made"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -318,21 +325,38 @@ grep -qx 'jar verified.' <<< "$verify_log" ||
   { printf '%s\n' "$verify_log" >&2; die "jarsigner -verify -strict did not report 'jar verified.'; nothing was written"; }
 echo "signed: one signer, certificate SHA-256 $cert (= keys/play-upload-cert.sha256), jarsigner -verify -strict passed"
 
-# Write the output: a complete file next to it, then a hard link to the final name, which
-# is atomic and fails if $dest exists (even as a dangling symlink), then the partial name
-# is removed. (mv -n checks first and renames after on some systems: not atomic.)
+# Write the output. A complete file is made next to it first; the final name is then
+# created with noclobber (set -C: open with O_EXCL), which refuses an existing file, a
+# dangling symlink (never followed) and a directory, atomically and on every file system
+# (hard links, as `ln` needs them, do not exist on FAT32/exFAT USB media). The partial file
+# is copied into that descriptor, and what was written is compared by hash. If anything
+# fails, only a $dest this run created is removed.
 part="$(mktemp "$cwd/.$out_name.XXXXXX")" || die "cannot write in $cwd; the signed bundle was not written"
 cp "$signed" "$part"
-if ! ln -- "$part" "$dest" 2> "$tmp/ln.log"; then
+set -C
+if ! { exec 9> "$dest"; } 2>| "$tmp/open.log"; then
+  set +C
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     die "$dest appeared meanwhile; it was left as it is and nothing was written"
   fi
-  cat "$tmp/ln.log" >&2
-  die "could not create $dest (a hard link from a temporary file in $cwd; does this file system support them?); nothing was written"
+  cat "$tmp/open.log" >&2
+  die "could not create $dest; nothing was written"
 fi
+set +C
+# Opened. It must be the plain file this open created (noclobber also opens a symlink to a
+# device such as /dev/null): otherwise it is not ours and is left alone.
+if [ ! -f "$dest" ] || [ -L "$dest" ]; then
+  exec 9>&-
+  die "$dest is not a plain file after creating it (appeared meanwhile?); it was left as it is and nothing was written"
+fi
+made="$dest"
+cat "$part" >&9 || die "could not write $dest; nothing was written"
+exec 9>&-
+[ "$(sha256_file "$dest")" = "$(sha256_file "$signed")" ] ||
+  die "$dest is not the bundle just verified (written incompletely?); nothing was written"
 rm -f "$part"
 part=""
-cmp -s "$signed" "$dest" || die "$dest is not the bundle just verified; delete it and investigate"
+made=""
 echo
 echo "wrote $dest"
 echo "SHA-256 $(sha256_file "$dest")"

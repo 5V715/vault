@@ -45,6 +45,11 @@ expect_fail assert_release_permissions_xml aab-manifest-extra-local-network.xml 
 expect_fail assert_release_permissions_xml aab-manifest-missing-permission.xml 'missing: android.permission.CAMERA'
 expect_fail assert_release_permissions_xml aab-manifest-extra-declared.xml '[(]declares[)].*not allowed: dev.silas.vault.EVIL'
 expect_fail assert_release_permissions_xml manifest-good.txt 'no package attribute'
+# Notations the reader must not skip over (each hides a permission from a naive match):
+for b in single-quote spaced-equals gt-in-attr other-prefix nameless nameless-sdk23 sdk-m double-name; do
+  expect_fail assert_release_permissions_xml "aab-manifest-bypass-$b.xml" 'cannot read the permissions'
+done
+expect_fail assert_release_permissions_xml aab-manifest-bypass-cr.xml 'not allowed: android.permission.READ_CONTACTS'
 
 expect_pass assert_debug_declares_local_network manifest-extra-local-network.txt
 expect_fail assert_debug_declares_local_network manifest-good.txt 'does not declare android.permission.ACCESS_LOCAL_NETWORK'
