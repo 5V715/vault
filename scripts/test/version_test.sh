@@ -92,7 +92,13 @@ if command -v localedef > /dev/null 2>&1 && localedef -i en_US -f UTF-8 "$tmp/en
   locales="$locales gen:en_US.UTF-8"
   affected="${affected:-generated}"
 fi
-if [ -z "$affected" ]; then
+# Only glibc widens [0-9] (getconf GNU_LIBC_VERSION answers there; macOS and musl have no
+# affected locale at all, so nothing is missing there).
+glibc=0
+if getconf GNU_LIBC_VERSION 2> /dev/null | grep -q '^glibc '; then glibc=1; fi
+if [ -z "$affected" ] && [ "$glibc" = 0 ]; then
+  echo "NOTE: not glibc (getconf GNU_LIBC_VERSION): no locale widens [0-9] here; the non-ASCII digit checks run under the locales that exist ($(printf '%s' "${locales:-C.UTF-8}" | tr '\n' ' '))"
+elif [ -z "$affected" ]; then
   echo "NOTE: no affected locale (en_US.UTF-8) is installed and localedef cannot generate one: the non-ASCII digit checks below only cover the locales that exist ($(printf '%s' "${locales:-C.UTF-8}" | tr '\n' ' '))"
   if [ "${CI:-}" = true ]; then
     echo "FAIL on CI an affected locale (installed en_US.UTF-8 or a working localedef) is required"; fails=$((fails + 1))
@@ -110,7 +116,18 @@ stubs="$tmp/stubs"
 mkdir "$stubs"
 printf '#!/bin/sh\nprintf "C\\nPOSIX\\n"\n' > "$stubs/locale"
 printf '#!/bin/sh\nexit 1\n' > "$stubs/localedef"
-chmod +x "$stubs/locale" "$stubs/localedef"
+printf '#!/bin/sh\necho "glibc 2.39"\n' > "$stubs/getconf"
+chmod +x "$stubs/locale" "$stubs/localedef" "$stubs/getconf"
+# The same, not glibc (getconf fails, as on macOS and musl): a NOTE, a pass even on CI.
+mkdir "$tmp/stubs-nonglibc"
+cp "$stubs/locale" "$stubs/localedef" "$tmp/stubs-nonglibc/"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/stubs-nonglibc/getconf"
+chmod +x "$tmp/stubs-nonglibc/getconf"
+nonglibc_passes_on_ci() {
+  local out rc=0
+  out="$(PATH="$tmp/stubs-nonglibc:$PATH" CI=true VAULT_TEST_LOCALE_PROBE_ONLY=1 "$BASH" "${BASH_SOURCE[0]}" 2>&1)" || rc=$?
+  [ "$rc" = 0 ] && grep -q '^NOTE: not glibc' <<< "$out" && ! grep -q '^FAIL' <<< "$out"
+}
 # probe_says <CI value> <pass|fail>: the probe ends as wanted and prints the NOTE.
 probe_says() {
   local out rc=0
@@ -120,6 +137,7 @@ probe_says() {
 }
 expect 0 "no affected locale, off CI: prints a NOTE and passes" probe_says false pass
 expect 0 "no affected locale, on CI: prints the NOTE and fails" probe_says true fail
+expect 0 "not glibc, on CI: prints the NOTE and passes" nonglibc_passes_on_ci
 
 # Raw UTF-8 bytes (\u escapes would depend on this script's own locale): ٠.1.0 0.١.0 0.1.٢
 # 0.1.0-rc.٣ ０.1.0 1٠.0.0 0.1.0-rc.1١ १.0.0 ¹.0.0 ².0.0 １.0.0 ١.0.0
