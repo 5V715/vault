@@ -132,7 +132,8 @@ jobs:
 
   # A GitHub artifact attestation for the unsigned APK: the owner's offline signing step
   # (scripts/sign-android-apk.sh) verifies it before signing, so a file swapped on the draft
-  # is never signed with the app's key. Only this job can mint attestations.
+  # is never signed with the app's key. Only this job and attest-android-aab (below) can mint
+  # attestations in this workflow.
   attest-android-apk:
     needs: [check-key, android-apk]
     runs-on: ubuntu-latest

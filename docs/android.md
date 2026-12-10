@@ -400,9 +400,16 @@ derived one.
       checks, sign, and upload `vault-android-0.1.0-rc.1.apk`. (If the keystore does not
       exist yet, run it with a throwaway copy made like step 3's: everything up to the
       certificate pin must pass; the pin check then refuses, as it should.)
-   3. optionally run `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the
+   3. optionally, once the upload key and `keys/play-upload-cert.sha256` exist (step 6),
+      exercise the bundle's attestation check before the first Play upload: from a
+      directory **outside** the clone, run
+      `<clone>/scripts/sign-android-aab.sh v0.1.0-rc.1 /media/offline/vault-play-upload.p12`
+      (see "Google Play bundle (offline)"). It must pass the attestation, package, version
+      and versionCode checks and write `vault-android-0.1.0-rc.1-play.aab` there; it
+      uploads nothing (delete the file if you do not upload it);
+   4. optionally run `scripts/sign-release.sh v0.1.0-rc.1 <release key>` and install the
       APK on a test phone;
-   4. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
+   5. delete the draft (`gh release delete v0.1.0-rc.1 --yes --repo 5V715/vault`). The tag
       stays (the ruleset blocks deletions); it is a pre-release and is never published.
 6. For Google Play: create the **upload key** offline, on the signing machine, in its own
    keystore, with a strong password, and back it up. It is a different key from the
@@ -440,10 +447,11 @@ derived one.
    the tools and, through `.github/workflows/android-release-apk.yml`, the APK with all
    three ABIs from a clean state (no Gradle cache, `--no-build-cache`), runs the APK
    checks (application id `dev.silas.vault`, versionName = tag), creates a GitHub
-   **artifact attestation** for `vault-android-1.2.3-unsigned.apk` (job
-   `attest-android-apk`, the only job allowed to mint one), and creates a **draft** holding
-   the archives, the unsigned APK and `SHA256SUMS` over all of them. (`ci` runs the same
-   APK workflow on every push.)
+   **artifact attestation** for `vault-android-1.2.3-unsigned.apk` and one for
+   `vault-android-1.2.3-unsigned.aab` (jobs `attest-android-apk` and `attest-android-aab`,
+   the only jobs of the workflow allowed to mint one), and creates a **draft** holding the
+   archives, the unsigned APK, the unsigned AAB and `SHA256SUMS` over all of them. (`ci`
+   runs the same APK workflow on every push.)
 3. On the signing machine. It needs `gh` (logged in) and, from the SDK build tools 35 or
    later, `apksigner`, `aapt2` and `zipalign` (set `APKSIGNER`, `AAPT2`, `ZIPALIGN` to their
    paths if they are not on `PATH`). The keystore stays offline; `gh` needs the network
@@ -479,8 +487,8 @@ derived one.
      https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/v1.2.3
      --source-ref refs/tags/v1.2.3 --source-digest <commit> --deny-self-hosted-runners`
      (`--signer-workflow` would also accept a look-alike such as `release.yml.yml`);
-   - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault` and
-     versionName `1.2.3`.
+   - and checks what it is: `aapt2 dump badging` must say package `dev.silas.vault`,
+     versionName `1.2.3` and the derived versionCode (see "Versions").
 
    Then it signs with
    `apksigner sign --ks <keystore> --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false`

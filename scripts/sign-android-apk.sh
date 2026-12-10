@@ -21,8 +21,8 @@
 #    https://github.com/5V715/vault/.github/workflows/release.yml@refs/tags/<tag> from that
 #    commit (gh attestation verify --cert-identity --source-digest; with --bundle, from a
 #    bundle downloaded beforehand, and with --trusted-root also without fetching Sigstore's
-#    trust root). And what it is: aapt2 dump badging must say package dev.silas.vault and
-#    versionName <version>.
+#    trust root). And what it is: aapt2 dump badging must say package dev.silas.vault,
+#    versionName <version> and the versionCode scripts/lib/version.sh derives from it.
 # 4. Signs it: apksigner sign --ks <keystore> with v2 and v3 enabled, v1 and v4 off
 #    (minSdk 30 needs no v1; no v4 file). apksigner asks for the keystore password. For a
 #    minSdk of 28 or more apksigner writes only the v3 signature: every device that can
@@ -191,7 +191,12 @@ apk_id="$(sed -nE "s/^package: name='([^']*)'.*/\1/p" <<< "$badging")"
 apk_version="$(sed -nE "s/^package: .* versionName='([^']*)'.*/\1/p" <<< "$badging")"
 [ "$apk_id" = "$APP_ID" ] || die "$unsigned is package '${apk_id:-?}', not $APP_ID; nothing was signed"
 [ "$apk_version" = "$version" ] || die "$unsigned has versionName '${apk_version:-?}', not $version; nothing was signed"
-echo "identity: $APP_ID $apk_version"
+# The versionCode rule (scripts/lib/version.sh code), as CI and sign-android-aab.sh check it.
+apk_code="$(sed -nE "s/^package: .* versionCode='([^']*)'.*/\1/p" <<< "$badging")"
+want_code="$("$root/scripts/lib/version.sh" code "$version")" || die "cannot derive the versionCode of $version"
+[ "$apk_code" = "$want_code" ] ||
+  die "$unsigned has versionCode ${apk_code:-?}, not $want_code (scripts/lib/version.sh code $version); nothing was signed"
+echo "identity: $APP_ID $apk_version (versionCode $apk_code)"
 
 echo "signing with $ks (apksigner asks for the keystore password)"
 "$apksigner" sign --ks "$ks" ${alias_args[@]+"${alias_args[@]}"} \

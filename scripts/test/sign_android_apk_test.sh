@@ -102,8 +102,12 @@ fake() {
   attest "$f" "$d/$unsigned" "refs/tags/$tag" "$src_commit"
   echo "$f"
 }
-# fake_apk <id> <versionName>: an unsigned APK as the fake aapt2 reads it.
-fake_apk() { printf 'FAKE-APK package=%s versionName=%s versionCode=4\nunsigned apk\n' "$1" "$2"; }
+# fake_apk <id> <versionName> [versionCode]: an unsigned APK as the fake aapt2 reads it
+# (versionCode: by default the one scripts/lib/version.sh derives from versionName).
+fake_apk() {
+  printf 'FAKE-APK package=%s versionName=%s versionCode=%s\nunsigned apk\n' "$1" "$2" \
+    "${3:-$("$scripts/lib/version.sh" code "$2" 2> /dev/null || echo 1)}"
+}
 # attest <fake> <file> [ref] [source-commit] [san]: an attestation as release.yml makes it
 # (fake gh's store): certificate SAN, source ref, source commit.
 attest() {
@@ -364,6 +368,22 @@ apk_checks_identity_and_alignment() {
   check "misaligned: uploads nothing" no_upload
 }
 
+# The versionCode must be the one scripts/lib/version.sh derives from the versionName.
+apk_refuses_wrong_version_code() {
+  [ "$real" = 0 ] || return 0
+  local r f
+  r="$(repo vcode)"; f="$(fake vcode)"
+  fake_apk dev.silas.vault "$version" 4 > "$tmp/vcode/x.apk"
+  replace_unsigned "$f" "$tmp/vcode/x.apk"
+  attest "$f" "$f/releases/$tag/$unsigned" # attested, but with the wrong versionCode
+  : > "$tmp/vcode/apksigner.log"
+  VAULT_FAKE_APKSIGNER_LOG="$tmp/vcode/apksigner.log" sign_apk vcode "$r" "$f" "$tag" "$tmp/offline/android.p12"
+  check "fails" failed
+  check "names the derived versionCode" says "versionCode 4, not $("$scripts/lib/version.sh" code "$version")"
+  check "never signs" test ! -s "$tmp/vcode/apksigner.log"
+  check "uploads nothing" no_upload
+}
+
 apk_failed_sums_upload_can_be_undone() {
   local r f d keep
   r="$(repo clobber)"; f="$(fake clobber)"
@@ -546,7 +566,7 @@ apk_validates_arguments() {
 
 all="apk_happy_path_then_sign_release apk_swap_between_the_scripts_is_refused apk_refuses_unattested_apk
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
-apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
+apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_refuses_wrong_version_code apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
 apk_refuses_missing_aab apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
 # shellcheck disable=SC2086 # word list
