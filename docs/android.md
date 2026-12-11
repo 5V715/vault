@@ -185,9 +185,11 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
 
 **Android 17 or later:** apps that target API 37 (this one does) need the runtime
 permission `ACCESS_LOCAL_NETWORK` (group Nearby devices) for LAN addresses. The **debug**
-build declares it and asks once when the vault list first shows; allow it. If you deny it,
-the list shows "Local network access is off" with **Ask again** and **Open settings**, and a
-LAN relay or replica would only time out. Release builds do not have the permission
+build declares it and asks once per app start, when the vault list first shows and the permission is not yet
+granted; allow it. If you deny it, the list shows "Local network access is off"
+with **Ask again** and **Open settings**, and a LAN relay or replica would only time out.
+After two denials Android stops showing the dialog, so **Ask again** does nothing visible
+and only **Open settings** (Nearby devices) helps. Release builds do not have the permission
 ([`docs/play-store.md`](play-store.md), "Android 17 local network protection").
 
 The vault is bound to the IP: if the computer's address changes, so does the origin,

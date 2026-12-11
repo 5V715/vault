@@ -18,7 +18,7 @@ source code in this repository (`5V715/vault`); the technical details are in
   and to the **replicas** you add. Every connection uses TLS, except plain `http` to the
   phone itself (loopback), which the app accepts for development.
 - On Android 17 and later, relays and replicas must be reachable at a **public address**;
-  the app does not ask for local-network access, so a LAN address times out.
+  release builds do not ask for local-network access, so a LAN address times out.
 
 ## What the app stores, and where
 

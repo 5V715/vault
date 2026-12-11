@@ -215,8 +215,8 @@ jobs:
             "vault-android-${VERSION}-unsigned.aab"
             "vault-android-${VERSION}-unsigned.apk"
           )
-          # Exactly the five archives, the unsigned AAB and the unsigned APK, nothing else. The owner adds
-          # the signed APK and its line (scripts/sign-android-apk.sh) before signing.
+          # Exactly the five archives, the unsigned AAB and the unsigned APK, nothing else. The owner
+          # adds the signed APK and its line (scripts/sign-android-apk.sh) before signing.
           [ "$(printf '%s\n' * | LC_ALL=C sort | tr '\n' ' ')" = "${expected[*]} " ] || { echo "::error::unexpected files:"; ls -l; exit 1; }
           LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS
           cat SHA256SUMS
