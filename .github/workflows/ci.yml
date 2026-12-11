@@ -722,6 +722,7 @@ jobs:
       - desktop
       - install-scripts
       - install-scripts-windows
+      - aab-real-jdk
       - wasm
       - vault-web
       - todo-example
