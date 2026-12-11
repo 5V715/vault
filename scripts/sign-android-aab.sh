@@ -24,14 +24,16 @@
 #    And what it is: the pinned bundletool (android/ci/bundletool.sha256; its SHA-256 is
 #    checked before it runs) dump manifest must say package dev.silas.vault, versionName
 #    <version> and the versionCode scripts/lib/version.sh derives from it, and the bundle
-#    must carry no signature yet (no META-INF/*.RSA, *.DSA, *.EC or *.SF).
+#    must carry no signature yet (no META-INF/*.RSA, *.DSA, *.EC, *.SF or SIG-*).
 # 4. Signs a copy in a private temporary directory: jarsigner -sigalg SHA256withRSA
 #    -digestalg SHA-256 with the upload keystore. jarsigner asks for the keystore (and key)
 #    password; it is never on a command line or in the environment.
 # 5. Verifies it: exactly one signer with one certificate, whose SHA-256 equals
 #    keys/play-upload-cert.sha256, and jarsigner -verify -strict with that certificate as
-#    the only trust anchor (a throwaway truststore in the temporary directory; its password
-#    protects nothing secret).
+#    the only trust anchor (a throwaway truststore in the temporary directory). Its fixed
+#    password (vault-public-truststore, in this script) protects nothing secret: the store
+#    holds only the public upload certificate, which is re-hashed against the pin before it
+#    is imported.
 # 6. Only then writes vault-android-<version>-play.aab into the current directory, prints
 #    its SHA-256 and the next step: upload it in the Play Console by hand.
 # The keystore is only ever passed to jarsigner by path. Needs git, gh (logged in), unzip
@@ -77,7 +79,25 @@ case "$0" in
   */*) ;;
   *) die "run this script by its path (e.g. scripts/sign-android-aab.sh), not by bare name" ;;
 esac
-root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
+# A symlink to the script (e.g. in ~/bin) is followed to the real file first, so the root is
+# the clone the script lives in, not the directory of the link. Every directory on the way is
+# resolved physically (cd -P): a ".." after a symlinked directory means the real parent, as
+# the kernel resolves it, never the textual one. Plain readlink (no -f: macOS).
+self="$0"
+hops=0
+while [ "$hops" -lt 40 ]; do
+  self_dir="$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd -P)" || die "cannot resolve the directory of $self"
+  self="$self_dir/$(basename -- "$self")"
+  [ -L "$self" ] || break
+  hops=$((hops + 1))
+  link="$(readlink -- "$self")" || die "cannot read the symlink $self"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$self_dir/$link" ;;
+  esac
+done
+[ ! -L "$self" ] || die "too many levels of symbolic links: $0"
+root="$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
 if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
@@ -101,7 +121,7 @@ sideload_pin="$(tr -d ' \r\n' < "$root/keys/android-cert.sha256" 2> /dev/null ||
 [ -e "$ks" ] || die "no such keystore: $ks"
 [ ! -L "$ks" ] || die "the keystore path must not be a symlink: $ks"
 [ -f "$ks" ] || die "not a regular file: $ks"
-ks_dir="$(CDPATH='' cd -- "$(dirname -- "$ks")" && pwd -P)"
+ks_dir="$(CDPATH='' cd -P -- "$(dirname -- "$ks")" && pwd -P)"
 ks="$ks_dir/$(basename -- "$ks")"
 case "$ks_dir/" in
   "$root"/*) die "the keystore must not be inside the repository ($root); keep it offline" ;;
@@ -170,9 +190,11 @@ done
 # Everything from here on happens in a private temporary directory, removed on exit.
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vault-aab.XXXXXX")"
 part=""
+made="" # the output, while this run has created it but not finished it
 cleanup() {
   rm -rf "$tmp"
   if [ -n "$part" ]; then rm -f "$part"; fi
+  if [ -n "$made" ] && [ -f "$made" ] && [ ! -L "$made" ]; then rm -f "$made"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -235,7 +257,7 @@ aab_code="$(attr android:versionCode)"
 [ "$aab_code" = "$want_code" ] ||
   die "$unsigned has versionCode ${aab_code:-?}, not $want_code (scripts/lib/version.sh code $version); nothing was signed"
 entries="$(unzip -Z1 "$tmp/dl/$unsigned")" || die "cannot list the entries of $unsigned; nothing was signed"
-sigs="$(printf '%s\n' "$entries" | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC|SF)$' || true)"
+sigs="$(printf '%s\n' "$entries" | grep -Ei '^META-INF/([^/]+\.(RSA|DSA|EC|SF)|SIG-[^/]*)$' || true)"
 [ -z "$sigs" ] ||
   die "$unsigned is already signed ($(printf '%s' "$sigs" | tr '\n' ' ')); the release ships it unsigned. Nothing was signed"
 echo "identity: $APP_ID versionName $aab_name versionCode $aab_code, unsigned"
@@ -276,7 +298,20 @@ tr -d '\r' < "$tmp/printcert-rfc.txt" |
   cat "$tmp/printcert-rfc.txt" >&2
   die "could not extract the signing certificate; nothing was written"
 }
-trust_pass=vault-public-truststore # protects only a public certificate
+# The certificate that goes into the truststore is the one that was checked: its own
+# fingerprint (keytool reads the PEM just extracted) must equal the pin, or the truststore
+# could trust something else than the pinned upload certificate.
+"$keytool" "${en[@]}" -printcert -file "$tmp/upload-cert.pem" > "$tmp/pem-print.txt" 2>&1 || {
+  cat "$tmp/pem-print.txt" >&2
+  die "keytool could not read the extracted signing certificate; nothing was written"
+}
+pem_fps="$(sed -nE 's/^[[:space:]]*SHA256: ([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' "$tmp/pem-print.txt")"
+[ "$(printf '%s\n' "$pem_fps" | grep -c .)" = 1 ] ||
+  { cat "$tmp/pem-print.txt" >&2; die "expected exactly one fingerprint for the extracted certificate; nothing was written"; }
+pem_cert="$(printf '%s' "$pem_fps" | tr -d ':' | tr 'A-F' 'a-f')"
+[ "$pem_cert" = "$pin" ] ||
+  die "the certificate extracted for the truststore has SHA-256 '${pem_cert:-none}', not the pinned $pin; nothing was written"
+trust_pass=vault-public-truststore # protects only a public certificate (see the header)
 "$keytool" "${en[@]}" -importcert -noprompt -keystore "$tmp/trust.p12" -storetype PKCS12 -storepass "$trust_pass" \
   -alias upload -file "$tmp/upload-cert.pem" > "$tmp/import.log" 2>&1 || {
   cat "$tmp/import.log" >&2
@@ -290,14 +325,38 @@ grep -qx 'jar verified.' <<< "$verify_log" ||
   { printf '%s\n' "$verify_log" >&2; die "jarsigner -verify -strict did not report 'jar verified.'; nothing was written"; }
 echo "signed: one signer, certificate SHA-256 $cert (= keys/play-upload-cert.sha256), jarsigner -verify -strict passed"
 
-# Write the output: a complete file next to it, then a rename that never replaces an
-# existing file (mv -n leaves the partial file in place if $dest appeared meanwhile).
+# Write the output. A complete file is made next to it first; the final name is then
+# created with noclobber (set -C: open with O_EXCL), which refuses an existing file, a
+# dangling symlink (never followed) and a directory, atomically and on every file system
+# (hard links, as `ln` needs them, do not exist on FAT32/exFAT USB media). The partial file
+# is copied into that descriptor, and what was written is compared by hash. If anything
+# fails, only a $dest this run created is removed.
 part="$(mktemp "$cwd/.$out_name.XXXXXX")" || die "cannot write in $cwd; the signed bundle was not written"
 cp "$signed" "$part"
-mv -n -- "$part" "$dest"
-[ ! -e "$part" ] || die "$dest appeared meanwhile; nothing was written"
+set -C
+if ! { exec 9> "$dest"; } 2>| "$tmp/open.log"; then
+  set +C
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    die "$dest appeared meanwhile; it was left as it is and nothing was written"
+  fi
+  cat "$tmp/open.log" >&2
+  die "could not create $dest; nothing was written"
+fi
+set +C
+# Opened. It must be the plain file this open created (noclobber also opens a symlink to a
+# device such as /dev/null): otherwise it is not ours and is left alone.
+if [ ! -f "$dest" ] || [ -L "$dest" ]; then
+  exec 9>&-
+  die "$dest is not a plain file after creating it (appeared meanwhile?); it was left as it is and nothing was written"
+fi
+made="$dest"
+cat "$part" >&9 || die "could not write $dest; nothing was written"
+exec 9>&-
+[ "$(sha256_file "$dest")" = "$(sha256_file "$signed")" ] ||
+  die "$dest is not the bundle just verified (written incompletely?); nothing was written"
+rm -f "$part"
 part=""
-cmp -s "$signed" "$dest" || die "$dest is not the bundle just verified; delete it and investigate"
+made=""
 echo
 echo "wrote $dest"
 echo "SHA-256 $(sha256_file "$dest")"

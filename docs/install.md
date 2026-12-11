@@ -221,8 +221,8 @@ fetch the script again. Publish the new fingerprint too.
    The script refuses unless the trust root is a real key, `gh` is logged in, the
    release is a draft and has no `SHA256SUMS.sig` yet, and the key file is outside the
    repository (and not a symlink). It downloads `SHA256SUMS` and checks that it lists
-   exactly the five archives and the two APKs of that version and that the draft holds
-   nothing else, that the signed APK on the draft matches its line, and that it is
+   exactly the five archives, the two APKs (unsigned and signed) and the unsigned AAB of
+   that version and that the draft holds nothing else, that the signed APK on the draft matches its line, and that it is
    signed with the pinned certificate (`apksigner`). It prints the file and asks `y/N`, signs
    with `ssh-keygen -Y sign -n vault-release` (which asks for the passphrase), and
    verifies the signature against `keys/allowed_signers`. Then it uploads

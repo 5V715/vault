@@ -156,11 +156,13 @@ manifest_permissions() {
       print (cur == "permission" ? "declares" : "uses"), quoted(attr_val($0)) }' "$1"
 }
 
-assert_release_permissions() {
-  local dump=$1 label=$2 lines pkg want got
-  lines="$(manifest_permissions "$dump")"
+# The allowlist check, over "<element> <name>" / "package <name>" lines (see
+# manifest_permissions): shared by the APK (aapt2 dump xmltree) and the AAB (bundletool
+# dump manifest, assert_release_permissions_xml).
+check_release_permission_lines() {
+  local lines=$1 label=$2 pkg want got kind
   pkg="$(awk '$1 == "package" { print $2; exit }' <<<"$lines")"
-  [ -n "$pkg" ] || fail "$label: no package attribute in the manifest dump (aapt2 output format changed?)"
+  [ -n "$pkg" ] || fail "$label: no package attribute in the manifest dump (aapt2 or bundletool output format changed?)"
   for kind in uses declares; do
     if [ "$kind" = uses ]; then
       want="$(printf '%s\n' "${RELEASE_USES_PERMISSIONS[@]}")"
@@ -173,6 +175,44 @@ assert_release_permissions() {
       fail "$label: permissions ($kind) differ from the allowlist in apk-assertions.sh; not allowed: $(comm -13 <(echo "$want") <(echo "$got") | tr '\n' ' ')missing: $(comm -23 <(echo "$want") <(echo "$got") | tr '\n' ' ')(all: $(echo "$got" | tr '\n' ' '))"
     fi
   done
+}
+
+assert_release_permissions() {
+  check_release_permission_lines "$(manifest_permissions "$1")" "$2"
+}
+
+# The same lines from `bundletool dump manifest` (the bundle's manifest as XML): the
+# package attribute of <manifest>, and the android:name of every <uses-permission>,
+# <uses-permission-sdk-23> and <permission> start tag. This is not an XML parser, so it is
+# fail-closed: CR is blank, every start tag of any <uses-permission...> or <permission>
+# element is counted (also unknown variants such as uses-permission-sdk-m), and the function
+# fails unless each one yielded exactly one android:name="..." (double quotes, the prefix
+# android: and no ">" in an earlier attribute, as bundletool prints them). Single quotes,
+# spaces around "=", another prefix, a missing name and the like are refused, not skipped.
+manifest_permissions_xml() {
+  local flat tags want_n got
+  flat="$(tr '\r\n\t' '   ' < "$1")"
+  want_n="$(grep -oE '<(uses-permission[-A-Za-z0-9_]*|permission)[[:space:]/>]' <<<"$flat" | wc -l | tr -d ' ')"
+  grep -oE '<manifest[[:space:]][^>]*>' <<<"$flat" | head -n 1 |
+    sed -nE 's/^<manifest[[:space:]](.*[[:space:]])?package="([^"]*)".*/package \2/p'
+  tags="$(grep -oE '<(uses-permission|uses-permission-sdk-23|permission)[[:space:]][^>]*>' <<<"$flat" || true)"
+  # (a tag naming itself twice is refused too: it is not counted as readable)
+  got="$(
+    { grep -vE 'android:name.*android:name' <<<"$tags" || true; } |
+    sed -nE 's/^<(uses-permission|uses-permission-sdk-23|permission)[[:space:]](.*[[:space:]])?android:name="([^"]*)".*$/\1 \3/p')"
+  if [ "$(grep -c . <<<"$got" || true)" != "$want_n" ]; then
+    echo "permission-parse-error: $want_n permission start tags, $(grep -c . <<<"$got" || true) readable android:name values" >&2
+    return 1
+  fi
+  [ -z "$got" ] || sed -E 's/^permission /declares /; s/^uses-permission(-sdk-23)? /uses /' <<<"$got"
+}
+
+assert_release_permissions_xml() {
+  local lines
+  # stderr is captured in the variable too (no temporary file, no name to plant).
+  lines="$(manifest_permissions_xml "$1" 2>&1)" ||
+    fail "$2: cannot read the permissions of the manifest dump reliably ($(sed -n 's/^permission-parse-error: //p' <<<"$lines")); refusing"
+  check_release_permission_lines "$lines" "$2"
 }
 
 # The debug APK declares the Android 17 local network permission (src/debug manifest:

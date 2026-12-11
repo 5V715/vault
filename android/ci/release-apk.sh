@@ -20,6 +20,10 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 apk="$here/../app/build/outputs/apk/release/app-release-unsigned.apk"
 aapt2="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2"
 
+sha256_file() {
+  if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+
 "$here/check-apks-selftest.sh"
 "$here/check-apks.sh"
 
@@ -47,4 +51,4 @@ mkdir -p "$out"
 dest="$out/vault-android-$version-unsigned.apk"
 cp "$apk" "$dest"
 echo "versionCode $code, versionName $name"
-(cd "$out" && sha256sum "$(basename "$dest")")
+printf '%s  %s\n' "$(sha256_file "$dest")" "$(basename "$dest")"

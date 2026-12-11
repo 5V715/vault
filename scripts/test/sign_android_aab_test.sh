@@ -60,8 +60,8 @@ jar="$tmp/offline/bundletool-all-1.18.3.jar"
 echo "fake bundletool" > "$jar"
 jar_pin="$(sha256_file "$jar")  bundletool-all-1.18.3.jar"
 
-# make_aab <out> <package> <versionName> <versionCode> [signed]: a bundle (ZIP) as the fake
-# bundletool reads it; "signed" adds a JAR signature block.
+# make_aab <out> <package> <versionName> <versionCode> [signed|sig]: a bundle (ZIP) as the fake
+# bundletool reads it; "signed" adds a JAR signature block, "sig" a META-INF/SIG-* entry.
 make_aab() {
   python3 -I -c '
 import sys, zipfile
@@ -74,7 +74,9 @@ with zipfile.ZipFile(out, "w") as z:
         f"android:versionCode=\"{code}\" android:versionName=\"{name}\" package=\"{pkg}\">\n"
         "  <application/>\n</manifest>\n")
     z.writestr("base/dex/classes.dex", "dex")
-    if len(sys.argv) > 5:
+    if len(sys.argv) > 5 and sys.argv[5] == "sig":
+        z.writestr("META-INF/SIG-UPLOAD", "x")  # a signature block named SIG-*
+    elif len(sys.argv) > 5:
         z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
         z.writestr("META-INF/CERT.SF", "Signature-Version: 1.0\n")
         z.writestr("META-INF/CERT.RSA", "FAKE-CERT " + "0" * 64 + "\n")
@@ -147,7 +149,7 @@ run() {
     VAULT_FAKE_GH_DIR="$f" VAULT_FAKE_GH_LOG="$log" VAULT_FAKE_JARSIGNER_LOG="$jlog" \
     JARSIGNER="$jarsigner" KEYTOOL="$keytool" JAVA="$java" BUNDLETOOL_JAR="$jar" \
     ${jdk_opts:+JAVA_TOOL_OPTIONS="$jdk_opts" LANG=de_DE.UTF-8} \
-    "$BASH" "$r/scripts/sign-android-aab.sh" "$@" 2>&1)" || rc=$?
+    "$BASH" "${via:-$r/scripts/sign-android-aab.sh}" "$@" 2>&1)" || rc=$?
 }
 
 check() {
@@ -222,6 +224,32 @@ happy_path() {
   fi
 }
 
+# Run through (a chain of) symlinks, the repository root is the clone the script lives in.
+works_through_symlinks() {
+  local r f w
+  r="$(repo linked)"; f="$(fake linked)"; w="$tmp/linked/work"
+  mkdir -p "$tmp/linked/links/bin" "$tmp/linked/links/etc"
+  ln -s "$r/scripts/sign-android-aab.sh" "$tmp/linked/links/etc/real.sh"
+  ln -s ../etc/real.sh "$tmp/linked/links/bin/sign-android-aab.sh" # a relative link to a link
+  via="$tmp/linked/links/bin/sign-android-aab.sh" run linked "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "via symlinks: exits 0" succeeded
+  check "via symlinks: writes $play" test -s "$w/$play"
+  check "via symlinks: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
+  # A directory on the link path is itself a symlink and the link target has "..": the real
+  # parent is meant (as the kernel resolves it), never the textual one, where a planted tree is.
+  r="$(repo linkedp)"
+  mkdir -p "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/vault/scripts/lib"
+  ln -s "$r" "$tmp/linked/p/real/tools/vault"
+  ln -s ../vault/scripts/sign-android-aab.sh "$tmp/linked/p/real/tools/bin/s.sh"
+  ln -s "$tmp/linked/p/real/tools/bin" "$tmp/linked/p/home/bin"
+  printf '#!/bin/sh\ntouch "%s"\nexit 0\n' "$tmp/linked/p/used" > "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  chmod +x "$tmp/linked/p/home/vault/scripts/lib/version.sh"
+  f="$(fake linkedp)"; mkdir -p "$tmp/linkedp/work"
+  via="$tmp/linked/p/home/bin/s.sh" run linkedp "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "symlinked directory, ..: exits 0 (the real root)" succeeded
+  check "symlinked directory, ..: the planted tree never ran" test ! -e "$tmp/linked/p/used"
+}
+
 placeholder_pin() {
   local r f
   r="$(repo placeholder 'PLACEHOLDER — owner must replace')"; f="$(fake placeholder)"
@@ -240,6 +268,19 @@ pin_equals_sideload_pin() {
   check "says the upload key must differ from the sideload key" says "must differ from keys/android-cert.sha256"
   check "talks to nothing" silent
   check "writes nothing" no_output samepin
+}
+
+# CDPATH set, the keystore given relative to the current directory: a directory of that name
+# under CDPATH must not be used.
+keystore_ignores_cdpath() {
+  local r f w
+  r="$(repo cdpath)"; f="$(fake cdpath)"; w="$tmp/cdpath/work"
+  mkdir -p "$tmp/cdpdecoy/ks" "$w/ks"
+  cp "$tmp/offline/upload.p12" "$w/ks/upload.p12" # run from $w: ks/upload.p12
+  CDPATH="$tmp/cdpdecoy" run cdpath "$r" "$f" "$tag" ks/upload.p12
+  check "CDPATH set, relative keystore path: exits 0" succeeded
+  check "CDPATH set, relative keystore path: writes $play" test -s "$w/$play"
+  rm -rf "$w/ks"
 }
 
 keystore_inside_repo() {
@@ -426,6 +467,77 @@ already_signed_input() {
   check "writes nothing" no_output presigned
 }
 
+# META-INF/SIG-* is a JAR signature block too (any name): the bundle counts as signed.
+sig_entry_is_signed() {
+  local r f
+  r="$(repo sigentry)"; f="$(fake sigentry)"
+  make_aab "$tmp/sigentry/x.aab" dev.silas.vault "$version" "$code" sig
+  replace_aab "$f" "$tmp/sigentry/x.aab"
+  run sigentry "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "META-INF/SIG-*: fails" failed
+  check "META-INF/SIG-*: says it is already signed" says "already signed"
+  check "META-INF/SIG-*: names the entry" says "META-INF/SIG-UPLOAD"
+  check "META-INF/SIG-*: never signs" never_signed
+  check "META-INF/SIG-*: writes nothing" no_output sigentry
+}
+
+# The certificate imported into the truststore is re-hashed: when the PEM extracted from the
+# signed bundle is not the pinned certificate, nothing is written (fake keytool only: it can
+# print another certificate for -printcert -rfc).
+truststore_certificate_is_the_pin() {
+  local r f w
+  if [ "$real" = 1 ]; then echo "  NOTE: needs the fake keytool; skipped with the real JDK"; return; fi
+  r="$(repo pemhash)"; f="$(fake pemhash)"; w="$tmp/pemhash/work"
+  VAULT_FAKE_KEYTOOL_RFC_CERT="$other_pin" run pemhash "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "other certificate in the PEM: fails" failed
+  check "other certificate in the PEM: says the extracted certificate is not the pin" says "extracted for the truststore has SHA-256 '$other_pin', not the pinned $pin"
+  check "other certificate in the PEM: writes nothing" no_output pemhash
+  run pemhash "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "the pinned certificate in the PEM: exits 0" succeeded
+  check "the pinned certificate in the PEM: writes $play" test -s "$w/$play"
+}
+
+# The output is created with noclobber (O_EXCL), not mv -n or ln: whatever appears under the
+# output's name while the owner types the password is never replaced or written through
+# (file, dangling symlink, symlink to /dev/null, directory, symlink to a directory), even
+# where mv would replace it (the mv shim drops -n and replaces, as a check-then-rename mv -n
+# loses a race). No hard links are needed (FAT32/exFAT media): an ln that always fails
+# changes nothing. Fake jarsigner only (it creates the intruder).
+publish_never_clobbers() {
+  local r f w sh kind
+  if [ "$real" = 1 ]; then echo "  NOTE: needs the fake jarsigner; skipped with the real JDK"; return; fi
+  r="$(repo race)"; f="$(fake race)"; w="$tmp/race/work"; sh="$tmp/race/shim"
+  mkdir -p "$sh"
+  printf '#!/bin/sh\nfor a; do shift; [ "$a" = -n ] || set -- "$@" "$a"; done\nexec /bin/mv -f "$@"\n' > "$sh/mv"
+  chmod +x "$sh/mv"
+  printf '#!/bin/sh\necho "ln: cannot create hard link: Operation not permitted" >&2\nexit 1\n' > "$sh/ln"
+  chmod +x "$sh/ln"
+  for kind in file symlink devnull dir dirlink; do
+    rm -rf "$w"; mkdir -p "$w"
+    PATH="$sh:$PATH" VAULT_FAKE_JARSIGNER_CREATE="$w/$play" VAULT_FAKE_JARSIGNER_CREATE_KIND="$kind" \
+      run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+    check "$kind appears while signing: fails" failed
+    check "$kind appears while signing: says so" says "appeared meanwhile"
+    check "$kind appears while signing: uploads nothing" no_upload
+    check "$kind appears while signing: nothing but the intruder is left" test "$(find "$w" -mindepth 1 -maxdepth 1 ! -name '*.dir' | sed 's#.*/##' | tr '\n' ' ')" = "$play "
+    case "$kind" in
+      file) check "file appears while signing: left as it was" test "$(cat "$w/$play")" = intruder ;;
+      symlink) check "symlink appears while signing: still dangling, its target not created" bash -c '[ -L "$1" ] && [ ! -e "$1.missing" ] && [ "$(readlink "$1")" = "$1.missing" ]' _ "$w/$play" ;;
+      devnull) check "devnull link appears while signing: still the link, /dev/null is no regular file" bash -c '[ "$(readlink "$1")" = /dev/null ] && [ -c /dev/null ]' _ "$w/$play" ;;
+      dir) check "directory appears while signing: empty" test -z "$(ls -A "$w/$play")" ;;
+      dirlink) check "directory link appears while signing: the directory is empty" test -z "$(ls -A "$w/$play.dir")" ;;
+    esac
+  done
+  # No hard links (ln always fails: FAT32/exFAT): it publishes all the same.
+  rm -rf "$w"; mkdir -p "$w"
+  PATH="$sh:$PATH" run race "$r" "$f" "$tag" "$tmp/offline/upload.p12"
+  check "ln always fails: exits 0" succeeded
+  check "ln always fails: writes $play" test -s "$w/$play"
+  check "ln always fails: signed with the pinned upload certificate" test "$(cert_of "$w/$play")" = "$pin"
+  check "ln always fails: leaves nothing else" test "$(ls -A "$w")" = "$play"
+  check "ln always fails: prints the file's SHA-256" says "$(sha256_file "$w/$play")"
+}
+
 invalid_tag() {
   local r f t
   r="$(repo badtag)"; f="$(fake badtag)"
@@ -483,9 +595,9 @@ german_jdk() {
   fi
 }
 
-all="happy_path placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
+all="happy_path keystore_ignores_cdpath works_through_symlinks placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
 wrong_identity wrong_source_digest moved_remote_tag hash_mismatch wrong_package wrong_version_code
-already_signed_input invalid_tag published_release_ok german_jdk"
+already_signed_input sig_entry_is_signed truststore_certificate_is_the_pin publish_never_clobbers invalid_tag published_release_ok german_jdk"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

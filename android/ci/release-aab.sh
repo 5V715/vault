@@ -11,7 +11,9 @@
 # dev.silas.vault, its versionName equals <version> (the tag without the leading v; empty:
 # take the bundle's own versionName, as ci.yml does on every push), that it is a release
 # version, that its versionCode is the one scripts/lib/version.sh derives from it, and
-# that the bundle carries no signature (no META-INF/*.RSA, *.DSA, *.EC or *.SF). Copies it
+# that its permissions are exactly the release allowlist of apk-assertions.sh (the one the
+# release APK is held to; the manifest as bundletool dumps it), and that the bundle
+# carries no signature (no META-INF/*.RSA, *.DSA, *.EC, *.SF or SIG-*). Copies it
 # to <out-dir>/vault-android-<version>-unsigned.aab. The owner signs it offline with the
 # upload key; this script and the workflow never sign and hold no key.
 # Needs java and unzip.
@@ -22,6 +24,11 @@ out="$2"
 here="$(cd "$(dirname "$0")" && pwd -P)"
 aab="$here/../app/build/outputs/bundle/release/app-release.aab"
 pin="$here/bundletool.sha256"
+
+# The permission allowlist and its check, shared with the APK (check-apks.sh). Sourced
+# first: this script's own fail() below is the one the assertions call.
+# shellcheck source=apk-assertions.sh
+source "$here/apk-assertions.sh"
 
 fail() { echo "::error::release-aab.sh: $*" >&2; exit 1; }
 sha256_file() {
@@ -61,6 +68,7 @@ id="$(attr package)"
 name="$(attr android:versionName)"
 code="$(attr android:versionCode)"
 echo "package=$id versionName=$name versionCode=$code"
+printf '%s\n' "$manifest" > "$work/manifest.xml"
 [ -n "$name" ] && [[ "$code" =~ ^[0-9]+$ ]] || fail "no versionName/versionCode in the bundle's manifest"
 [ "$id" = dev.silas.vault ] || fail "the bundle's application id is '$id', not dev.silas.vault (permanent: owner decision 2026-11-27)"
 if [ -z "$version" ]; then
@@ -73,14 +81,18 @@ want_code="$("$here/../../scripts/lib/version.sh" code "$version")" ||
 [ "$code" = "$want_code" ] ||
   fail "the bundle's versionCode is $code but versionName $name needs $want_code (scripts/lib/version.sh): android/app/build.gradle.kts and scripts/lib/version.sh disagree"
 
+# The permissions, exactly the release allowlist (as for the APK).
+assert_release_permissions_xml "$work/manifest.xml" "the bundle"
+echo "permissions: the release allowlist"
+
 # Unsigned: no JAR signature (AGP would sign a bundle with the debug key if the release
 # build type named a debug signing config; it must not).
 entries="$(unzip -Z1 "$aab")" || fail "cannot list the bundle's entries"
-sigs="$(printf '%s\n' "$entries" | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC|SF)$' || true)"
+sigs="$(printf '%s\n' "$entries" | grep -Ei '^META-INF/([^/]+\.(RSA|DSA|EC|SF)|SIG-[^/]*)$' || true)"
 [ -z "$sigs" ] || fail "the bundle is signed (it must ship unsigned; the owner signs offline): $(printf '%s' "$sigs" | tr '\n' ' ')"
 
 mkdir -p "$out"
 dest="$out/vault-android-$version-unsigned.aab"
 cp "$aab" "$dest"
 echo "versionCode $code, versionName $name, unsigned"
-(cd "$out" && sha256sum "$(basename "$dest")")
+printf '%s  %s\n' "$(sha256_file "$dest")" "$(basename "$dest")"

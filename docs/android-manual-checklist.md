@@ -100,9 +100,10 @@ result. `adb` commands assume USB debugging; `<pkg>` is `dev.silas.vault`.
 
 ## 5. Sessions and locking
 
-- [ ] **Notification**: while a session runs, "Vault sessions" shows the app and origin
-      with **Stop**; on the lock screen it shows neither. **Stop** in the notification
-      locks the vault at once and the browser loses the session.
+- [ ] **Notification**: while a session runs, its title ("Vault session running", "Pairing a browser" or
+      "N vault sessions") with the app and origin shows with **Stop**; on the lock screen
+      only the title "Vault session running" shows, no app or origin. **Stop** in the
+      notification locks the vault at once and the browser loses the session.
 - [ ] **Screen off locks** (setting on, the default): with a session running, press
       power. Expected: the session ends, the vault is locked; the browser must pair
       again.

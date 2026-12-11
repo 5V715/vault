@@ -75,7 +75,25 @@ case "$0" in
   */*) ;;
   *) die "run this script by its path (e.g. scripts/sign-android-apk.sh), not by bare name" ;;
 esac
-root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)" || die "cannot find the repository root"
+# A symlink to the script (e.g. in ~/bin) is followed to the real file first, so the root is
+# the clone the script lives in, not the directory of the link. Every directory on the way is
+# resolved physically (cd -P): a ".." after a symlinked directory means the real parent, as
+# the kernel resolves it, never the textual one. Plain readlink (no -f: macOS).
+self="$0"
+hops=0
+while [ "$hops" -lt 40 ]; do
+  self_dir="$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd -P)" || die "cannot resolve the directory of $self"
+  self="$self_dir/$(basename -- "$self")"
+  [ -L "$self" ] || break
+  hops=$((hops + 1))
+  link="$(readlink -- "$self")" || die "cannot read the symlink $self"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$self_dir/$link" ;;
+  esac
+done
+[ ! -L "$self" ] || die "too many levels of symbolic links: $0"
+root="$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd -P)" || die "cannot find the repository root"
 # The version rule (scripts/lib/version.sh): vX.Y.Z or vX.Y.Z-rc.N, MINOR and PATCH 0-99, N 1-98.
 if [[ "$tag" != v* ]] || ! "$root/scripts/lib/version.sh" valid "${tag#v}"; then
   die "invalid tag '$tag' (expected vX.Y.Z or vX.Y.Z-rc.N; MINOR, PATCH 0-99; N 1-98)"
@@ -95,8 +113,8 @@ pin="$(tr -d ' \r\n' < "$pin_file")"
 [ -e "$ks" ] || die "no such keystore: $ks"
 [ ! -L "$ks" ] || die "the keystore path must not be a symlink: $ks"
 [ -f "$ks" ] || die "not a regular file: $ks"
-ks_dir="$(cd "$(dirname "$ks")" && pwd -P)"
-ks="$ks_dir/$(basename "$ks")"
+ks_dir="$(CDPATH='' cd -P -- "$(dirname -- "$ks")" && pwd -P)"
+ks="$ks_dir/$(basename -- "$ks")"
 case "$ks_dir/" in
   "$root"/*) die "the keystore must not be inside the repository ($root); keep it offline" ;;
 esac

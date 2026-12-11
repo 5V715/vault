@@ -185,9 +185,11 @@ script on a computer in the same network ([`docs/getting-started.md`](getting-st
 
 **Android 17 or later:** apps that target API 37 (this one does) need the runtime
 permission `ACCESS_LOCAL_NETWORK` (group Nearby devices) for LAN addresses. The **debug**
-build declares it and asks once when the vault list first shows; allow it. If you deny it,
-the list shows "Local network access is off" with **Ask again** and **Open settings**, and a
-LAN relay or replica would only time out. Release builds do not have the permission
+build declares it and asks once per app start, when the vault list first shows and the permission is not yet
+granted; allow it. If you deny it, the list shows "Local network access is off"
+with **Ask again** and **Open settings**, and a LAN relay or replica would only time out.
+After two denials Android stops showing the dialog, so **Ask again** does nothing visible
+and only **Open settings** (Nearby devices) helps. Release builds do not have the permission
 ([`docs/play-store.md`](play-store.md), "Android 17 local network protection").
 
 The vault is bound to the IP: if the computer's address changes, so does the origin,
@@ -575,6 +577,12 @@ prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing
 truststore in the script's temporary directory with a **fixed password on the `keytool` and
 `jarsigner` command lines**; that is acceptable because it holds only the public upload
 certificate. The keystore password with the private key is never on a command line.
+While it writes, the script briefly creates a partial file
+`.vault-android-1.2.3-play.aab.XXXXXX` (random suffix) in the output directory, then
+creates the final name exclusively (an existing file, link or directory of that name is
+never replaced or written through; no hard links are needed, so a FAT32/exFAT USB stick
+works). On any failure the partial file, and a final file this run had created, are
+removed: nothing is left behind.
 `scripts/test/sign_android_aab_test.sh` tests it against the fake GitHub, with fake
 `jarsigner`/`keytool` and, in CI on Linux, the JDK's.
 
