@@ -566,6 +566,19 @@ apk_refuses_keystore_inside_repo() {
   check "missing keystore: refused" failed
 }
 
+# CDPATH set, and the keystore given relative to the current directory: a directory of that
+# name under CDPATH must not be used (cd would print it and go there).
+apk_ignores_cdpath_for_the_keystore() {
+  local r f
+  r="$(repo cdpath)"; f="$(fake cdpath)"
+  mkdir -p "$tmp/cdpdecoy/offline"
+  cd "$tmp" || return 1
+  CDPATH="$tmp/cdpdecoy" sign_apk cdpath "$r" "$f" "$tag" offline/android.p12
+  cd - > /dev/null || return 1
+  check "CDPATH set, relative keystore path: exits 0" succeeded
+  check "CDPATH set, relative keystore path: uploads the signed APK" test -s "$f/releases/$tag/$signed"
+}
+
 # The script finds scripts/lib/version.sh and its repository from its own path only: never
 # through the current directory (run by bare name, bash found it in PATH: $0 has no
 # directory) or CDPATH.
@@ -616,7 +629,7 @@ all="apk_happy_path_then_sign_release apk_fake_helper_has_no_fallback_code apk_w
 apk_binds_the_attestation_to_the_local_tag_commit apk_checks_a_signed_tag
 apk_verifies_a_downloaded_bundle apk_checks_identity_and_alignment apk_refuses_wrong_version_code apk_failed_sums_upload_can_be_undone apk_key_alias_is_passed apk_refuses_placeholder_pin apk_refuses_wrong_keystore
 apk_refuses_tampered_unsigned_apk apk_refuses_missing_scheme apk_refuses_signed_or_published_release
-apk_refuses_missing_aab apk_refuses_keystore_inside_repo apk_ignores_planted_scripts apk_validates_arguments"
+apk_refuses_missing_aab apk_refuses_keystore_inside_repo apk_ignores_cdpath_for_the_keystore apk_ignores_planted_scripts apk_validates_arguments"
 # shellcheck disable=SC2086 # word list
 [ $# -gt 0 ] || set -- $all
 for t in "$@"; do

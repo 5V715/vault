@@ -577,6 +577,12 @@ prints its SHA-256. Upload that file in the Play Console (an rc tag to a testing
 truststore in the script's temporary directory with a **fixed password on the `keytool` and
 `jarsigner` command lines**; that is acceptable because it holds only the public upload
 certificate. The keystore password with the private key is never on a command line.
+While it writes, the script briefly creates a partial file
+`.vault-android-1.2.3-play.aab.XXXXXX` (random suffix) in the output directory, then
+creates the final name exclusively (an existing file, link or directory of that name is
+never replaced or written through; no hard links are needed, so a FAT32/exFAT USB stick
+works). On any failure the partial file, and a final file this run had created, are
+removed: nothing is left behind.
 `scripts/test/sign_android_aab_test.sh` tests it against the fake GitHub, with fake
 `jarsigner`/`keytool` and, in CI on Linux, the JDK's.
 

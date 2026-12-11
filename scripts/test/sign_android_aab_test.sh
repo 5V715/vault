@@ -270,6 +270,19 @@ pin_equals_sideload_pin() {
   check "writes nothing" no_output samepin
 }
 
+# CDPATH set, the keystore given relative to the current directory: a directory of that name
+# under CDPATH must not be used.
+keystore_ignores_cdpath() {
+  local r f w
+  r="$(repo cdpath)"; f="$(fake cdpath)"; w="$tmp/cdpath/work"
+  mkdir -p "$tmp/cdpdecoy/ks" "$w/ks"
+  cp "$tmp/offline/upload.p12" "$w/ks/upload.p12" # run from $w: ks/upload.p12
+  CDPATH="$tmp/cdpdecoy" run cdpath "$r" "$f" "$tag" ks/upload.p12
+  check "CDPATH set, relative keystore path: exits 0" succeeded
+  check "CDPATH set, relative keystore path: writes $play" test -s "$w/$play"
+  rm -rf "$w/ks"
+}
+
 keystore_inside_repo() {
   local r f
   r="$(repo ksrepo)"; f="$(fake ksrepo)"
@@ -582,7 +595,7 @@ german_jdk() {
   fi
 }
 
-all="happy_path works_through_symlinks placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
+all="happy_path keystore_ignores_cdpath works_through_symlinks placeholder_pin pin_equals_sideload_pin keystore_inside_repo output_dir_inside_repo
 wrong_identity wrong_source_digest moved_remote_tag hash_mismatch wrong_package wrong_version_code
 already_signed_input sig_entry_is_signed truststore_certificate_is_the_pin publish_never_clobbers invalid_tag published_release_ok german_jdk"
 # shellcheck disable=SC2086 # word list

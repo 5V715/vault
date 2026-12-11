@@ -5,9 +5,12 @@
 # fail with the expected message. Needs no Android tooling.
 set -euo pipefail
 cd "$(dirname "$0")"
+selftest_self="$PWD/$(basename -- "$0")"
 # shellcheck source=apk-assertions.sh
 source ./apk-assertions.sh
 errors=0
+tmp_nopy="$(mktemp -d "${TMPDIR:-/tmp}/vault-selftest-nopy.XXXXXX")"
+trap 'rm -rf "$tmp_nopy"' EXIT
 
 expect_pass() { # <function> <fixture>
   if ! out="$("$1" "testdata/$2" "$2" 2>&1)"; then
@@ -45,6 +48,13 @@ expect_fail assert_release_permissions_xml aab-manifest-extra-local-network.xml 
 expect_fail assert_release_permissions_xml aab-manifest-missing-permission.xml 'missing: android.permission.CAMERA'
 expect_fail assert_release_permissions_xml aab-manifest-extra-declared.xml '[(]declares[)].*not allowed: dev.silas.vault.EVIL'
 expect_fail assert_release_permissions_xml manifest-good.txt 'no package attribute'
+# The reader needs no temporary file: with an unusable TMPDIR it still reads and refuses.
+saved_tmpdir="${TMPDIR-}"; had_tmpdir="${TMPDIR+set}"
+export TMPDIR=/nonexistent/vault-selftest
+expect_pass assert_release_permissions_xml aab-manifest-good.xml
+expect_fail assert_release_permissions_xml aab-manifest-bypass-nameless.xml 'cannot read the permissions'
+if [ -n "$had_tmpdir" ]; then export TMPDIR="$saved_tmpdir"; else unset TMPDIR; fi
+
 # Notations the reader must not skip over (each hides a permission from a naive match):
 for b in single-quote spaced-equals gt-in-attr other-prefix nameless nameless-sdk23 sdk-m double-name; do
   expect_fail assert_release_permissions_xml "aab-manifest-bypass-$b.xml" 'cannot read the permissions'
@@ -89,7 +99,7 @@ expect_fail assert_dex_lacks_debug_only_code empty.bin 'no dex content'
 if command -v python3 > /dev/null 2>&1; then
   root="$(cd ../.. && pwd -P)"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/vault-release-aab-selftest.XXXXXX")"
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp" "$tmp_nopy"' EXIT
   mkdir -p "$tmp/tree/android/ci" "$tmp/tree/scripts/lib" "$tmp/bin"
   cp release-aab.sh apk-assertions.sh "$tmp/tree/android/ci/"
   cp "$root/scripts/lib/version.sh" "$tmp/tree/scripts/lib/"
@@ -147,6 +157,23 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
   if [ "$(tail -n 1 <<<"$aab_out")" != "$want_hash  vault-android-0.1.0-unsigned.aab" ]; then
     echo "selftest FAIL: release-aab.sh shasum only: wrong hash line: $aab_out" >&2; errors=$((errors + 1))
   fi
+  # release-apk.sh prints its hash through the same helper: shasum only (no sha256sum) works.
+  # The APK checks themselves are stubs here (they need the Android SDK); aapt2 is the fake.
+  cp release-apk.sh "$tmp/tree/android/ci/"
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/tree/android/ci/check-apks.sh"
+  cp "$tmp/tree/android/ci/check-apks.sh" "$tmp/tree/android/ci/check-apks-selftest.sh"
+  chmod +x "$tmp/tree/android/ci/"*.sh
+  mkdir -p "$tmp/tree/android/app/build/outputs/apk/release" "$tmp/sdk/build-tools/1"
+  printf 'FAKE-APK package=dev.silas.vault versionName=0.1.0 versionCode=10099\nunsigned apk\n' \
+    > "$tmp/tree/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+  ln -sf "$root/scripts/test/fake-android-tools/aapt2" "$tmp/sdk/build-tools/1/aapt2"
+  apk_rc=0
+  apk_out="$(env PATH="$tmp/nosum" ANDROID_HOME="$tmp/sdk" ANDROID_BUILD_TOOLS=1 "$BASH" "$tmp/tree/android/ci/release-apk.sh" 0.1.0 "$tmp/apkout" 2>&1)" || apk_rc=$?
+  apk_hash="$(python3 -I -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/apkout/vault-android-0.1.0-unsigned.apk" 2> /dev/null || true)"
+  if [ "$apk_rc" != 0 ] || [ -z "$apk_hash" ] || [ "$(tail -n 1 <<<"$apk_out")" != "$apk_hash  vault-android-0.1.0-unsigned.apk" ]; then
+    echo "selftest FAIL: release-apk.sh with shasum only (no sha256sum): rc $apk_rc: $apk_out" >&2
+    errors=$((errors + 1))
+  fi
   # Permissions: the APK's allowlist holds for the bundle too.
   make_bundle aab-manifest-extra-permission.xml
   run_release_aab "$normal_path"
@@ -163,6 +190,29 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     run_release_aab "$normal_path"
     aab_expect "signed ($e)" fail 'the bundle is signed'
   done
+elif [ "${CI:-}" = true ]; then
+  echo "selftest FAIL: python3 is missing: the release-aab.sh and release-apk.sh section cannot run (on CI it must)" >&2
+  errors=$((errors + 1))
+else
+  echo "NOTE: python3 is missing: the release-aab.sh and release-apk.sh section of this self-test is skipped"
+fi
+
+# Without python3 (a PATH of just the tools this script needs): off CI a NOTE and a pass,
+# on CI a failure. (Not run again by the inner runs.)
+if [ -z "${VAULT_SELFTEST_INNER:-}" ]; then
+  mkdir -p "$tmp_nopy"
+  for t in bash env sed grep awk tr mktemp cp mkdir rm dirname basename wc head comm sort cat cut ln chmod unzip; do
+    for d in /usr/bin /bin; do [ -x "$d/$t" ] && { ln -sf "$d/$t" "$tmp_nopy/$t"; break; }; done
+  done
+  nopy_run() { PATH="$tmp_nopy" CI="$1" VAULT_SELFTEST_INNER=1 "$BASH" "$selftest_self" 2>&1; }
+  nopy_rc=0; nopy_out="$(nopy_run false)" || nopy_rc=$?
+  if [ "$nopy_rc" != 0 ] || ! grep -q '^NOTE: python3 is missing' <<<"$nopy_out"; then
+    echo "selftest FAIL: without python3, off CI: expected a NOTE and a pass (rc $nopy_rc): $nopy_out" >&2; errors=$((errors + 1))
+  fi
+  nopy_rc=0; nopy_out="$(nopy_run true)" || nopy_rc=$?
+  if [ "$nopy_rc" = 0 ] || ! grep -q 'python3 is missing' <<<"$nopy_out"; then
+    echo "selftest FAIL: without python3, on CI: expected a failure (rc $nopy_rc): $nopy_out" >&2; errors=$((errors + 1))
+  fi
 fi
 
 if [ "$errors" -ne 0 ]; then

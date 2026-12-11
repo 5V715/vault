@@ -121,7 +121,7 @@ sideload_pin="$(tr -d ' \r\n' < "$root/keys/android-cert.sha256" 2> /dev/null ||
 [ -e "$ks" ] || die "no such keystore: $ks"
 [ ! -L "$ks" ] || die "the keystore path must not be a symlink: $ks"
 [ -f "$ks" ] || die "not a regular file: $ks"
-ks_dir="$(CDPATH='' cd -- "$(dirname -- "$ks")" && pwd -P)"
+ks_dir="$(CDPATH='' cd -P -- "$(dirname -- "$ks")" && pwd -P)"
 ks="$ks_dir/$(basename -- "$ks")"
 case "$ks_dir/" in
   "$root"/*) die "the keystore must not be inside the repository ($root); keep it offline" ;;

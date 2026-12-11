@@ -209,9 +209,9 @@ manifest_permissions_xml() {
 
 assert_release_permissions_xml() {
   local lines
-  lines="$(manifest_permissions_xml "$1" 2> "${TMPDIR:-/tmp}/perm-parse.$$")" ||
-    { lines="$(cat "${TMPDIR:-/tmp}/perm-parse.$$")"; rm -f "${TMPDIR:-/tmp}/perm-parse.$$"; fail "$2: cannot read the permissions of the manifest dump reliably (${lines#permission-parse-error: }); refusing"; }
-  rm -f "${TMPDIR:-/tmp}/perm-parse.$$"
+  # stderr is captured in the variable too (no temporary file, no name to plant).
+  lines="$(manifest_permissions_xml "$1" 2>&1)" ||
+    fail "$2: cannot read the permissions of the manifest dump reliably ($(sed -n 's/^permission-parse-error: //p' <<<"$lines")); refusing"
   check_release_permission_lines "$lines" "$2"
 }
 

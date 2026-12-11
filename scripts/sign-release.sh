@@ -72,8 +72,8 @@ version="${tag#v}"
 [ -e "$key" ] || die "no such key file: $key"
 [ ! -L "$key" ] || die "the key path must not be a symlink: $key"
 [ -f "$key" ] || die "not a regular file: $key"
-key_dir="$(cd "$(dirname "$key")" && pwd -P)"
-key="$key_dir/$(basename "$key")"
+key_dir="$(CDPATH='' cd -P -- "$(dirname -- "$key")" && pwd -P)"
+key="$key_dir/$(basename -- "$key")"
 case "$key_dir/" in
   "$root"/*) die "the private key must not be inside the repository ($root); keep it offline" ;;
 esac

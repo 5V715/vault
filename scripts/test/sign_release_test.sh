@@ -190,6 +190,19 @@ sign_refuses_key_inside_repo() {
   check "missing key file: refused" failed
 }
 
+# CDPATH set, and the key given relative to the current directory: a directory of that name
+# under CDPATH must not be used (cd would print it and go there), so the key is found.
+sign_ignores_cdpath_for_the_key() {
+  local r f
+  r="$(repo cdpath)"; f="$(fake cdpath)"
+  mkdir -p "$tmp/cdpdecoy/offline"
+  cd "$tmp" || return 1
+  CDPATH="$tmp/cdpdecoy" run cdpath "$r" "$f" y "$tag" offline/release
+  cd - > /dev/null || return 1
+  check "CDPATH set, relative key path: exits 0" succeeded
+  check "CDPATH set, relative key path: publishes the release" published "$f"
+}
+
 sign_refuses_wrong_key() {
   local r f
   r="$(repo wrong)"; f="$(fake wrong)"
@@ -381,7 +394,7 @@ sign_validates_arguments() {
   check "no key: talks to nothing" test ! -s "$log"
 }
 
-all="sign_happy_path sign_works_through_symlinks sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
+all="sign_happy_path sign_ignores_cdpath_for_the_key sign_works_through_symlinks sign_aborts_without_confirmation sign_refuses_non_draft sign_refuses_already_signed
 sign_refuses_key_inside_repo sign_refuses_wrong_key sign_refuses_placeholder_trust_root
 sign_refuses_unexpected_sums sign_requires_signed_apk sign_requires_unsigned_aab sign_refuses_swapped_signed_apk sign_refuses_other_owner_signed_apk sign_refuses_unlisted_assets sign_requires_gh_login sign_ignores_planted_scripts sign_validates_arguments"
 # shellcheck disable=SC2086 # word list
