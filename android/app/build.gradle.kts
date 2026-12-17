@@ -5,7 +5,7 @@ plugins {
 }
 
 // The one place the app's version is set; release tags are v<appVersionName>.
-val appVersionName = "0.1.0"
+val appVersionName = "0.1.1"
 
 // versionCode = MAJOR*1000000 + MINOR*10000 + PATCH*100 + N (N: the rc number 1-98 for
 // -rc.N, 99 for a final release). Same rule as scripts/lib/version.sh, which the
