@@ -132,3 +132,17 @@ the app; the indirect signal comes about 10 s late, later with some passcode set
 (a) Any leaving of the app locks the vault at once while "Lock when the phone locks" is on: no grace.
 (b) Both get the grace, cut short when that signal arrives; the setting's text must not promise an
 immediate lock.
+
+## Owner decisions (2026-12-29, final; override everything above)
+1. **Leaving the vault app locks at once.** Entering the background (app switch, Home, phone lock) denies
+   a pending approval and locks every vault immediately; the session ends and the browser pairs again.
+   There is no grace period. The background-task time is used only to finish `lock()`, deliver `Ended`
+   and save the anti-rollback record, never to keep serving; the `backgroundTimeRemaining` margin rule
+   no longer applies. The Android setting "Lock when the screen turns off" has no iPhone counterpart
+   (my call: a switch would only weaken this). The Face ID/passcode sheet, Control Center and
+   notification banners make the app inactive, not backgrounded, and do not lock it; content is covered.
+2. **Backups also run while the iPhone is locked.** The background key (manifest key, replica
+   credentials, anti-rollback record) is `AfterFirstUnlockThisDeviceOnly`; its files use "until first
+   unlock". The CRK stays behind Face ID/passcode. The docs and privacy text state the cost: someone who
+   breaks into a locked, running phone could reach the replica credentials, never vault contents.
+   Replication after a session needs only this key, so it may continue in the background after the lock.
