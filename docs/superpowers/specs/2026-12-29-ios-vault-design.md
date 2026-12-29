@@ -104,3 +104,31 @@ BGContinuedProcessingTask experiment.
 - iOS gives no exact grace time: lock on the expiration handler, never on an assumed 30 s.
 - UniFFI async cancellation in Swift must deny approvals as in Kotlin: test first.
 - App Review may question a foreground-only server: explain pairing in the review notes with a demo.
+
+## Corrections and calls after the builder check
+These override the text above where they differ. The check read code and Apple's pages; nothing was run.
+
+- **New Rust API is needed: cancellation.** Cancelling a Swift `Task` does not stop a running Rust call
+  (the generated Swift has no cancellation handler; Kotlin's has). `replicate`, `restore` and
+  `serve_offer` get an explicit cancel, usable from both platforms; Android behaviour stays the same.
+  Early in the plan, tested in Rust and from Swift. In the other direction, the Swift approver must
+  answer (deny) when its task is cancelled.
+- **Locking starts before time runs out.** `lock()` waits for a request, unlock or compaction in
+  progress, so it can exceed what an expiration handler may take. Start locking when
+  `backgroundTimeRemaining` falls below a margin (start at 10 s, tune on a device); the handler is the
+  last resort. End the background task only after `lock()` returned and `Ended` arrived, with a cap, so
+  the browser learns of it. No automatic compaction starts while the app is in the background.
+- **`HighWaterStore` never hops to the main thread** (deadlock with a main-thread `lock()`).
+- **File protection:** container files (already encrypted) use "until first unlock" in every case, so a
+  commit during the grace works on a locked phone. Only the background key follows the owner's decision.
+- **Moving between phones is one-way.** Restore on the new phone, then delete the vault on the old one;
+  the restore flow and docs say so. Changes the old phone never replicated are not included. Using one
+  vault on two phones is not supported (replicas diverge), as today.
+- **Release build:** made on the owner's Mac by a script that checks the pinned Rust, UniFFI and Xcode
+  versions and a clean tag, then archives and signs. CI builds the same script unsigned to prove it works.
+
+**Open owner decision 2, phone lock:** iOS gives apps no reliable way to tell a phone lock from leaving
+the app; the indirect signal comes about 10 s late, later with some passcode settings.
+(a) Any leaving of the app locks the vault at once while "Lock when the phone locks" is on: no grace.
+(b) Both get the grace, cut short when that signal arrives; the setting's text must not promise an
+immediate lock.
