@@ -1940,6 +1940,7 @@ async fn lock_abandoning_compaction_finishes_a_started_manifest_write() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_abandoning_compaction_reports_a_committed_compaction() {
     let (v, h, before) = HeldVault::compacting(Hold::Deletes).await;
+    assert_eq!(v.mark().seq, before + 1, "reported before the first delete");
     in_time(v.s.lock_abandoning_compaction()).await;
     assert!(v.s.is_locked());
     assert_eq!(ended(h).await, EndReason::Closed);
@@ -1965,6 +1966,83 @@ async fn lock_abandoning_compaction_stops_compact_with() {
     assert!(v.s.is_locked());
     v.backend.release();
     v.expect_stored(before, &distinct(3)).await;
+}
+
+/// The same for the host's "compact now" on a locked vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_with_reports_its_mark_before_the_deletes() {
+    let v = HeldVault::new(never()).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    close(&mut b, h).await;
+    v.s.lock().await;
+    let before = v.mark().seq;
+    let c = v.reopen().await;
+    v.backend.hold(Hold::Deletes);
+    let s = v.s.clone();
+    let compaction = tokio::spawn(async move { s.compact_with(c).await });
+    v.backend.wait_held(1).await;
+    assert_eq!(v.mark().seq, before + 1);
+    in_time(v.s.lock_abandoning_compaction()).await;
+    let seq = in_time(compaction).await.unwrap().unwrap();
+    assert_eq!(seq, Some(before + 1));
+    v.backend.release();
+    v.expect_stored(before + 1, &distinct(3)).await;
+}
+
+/// Segments that no manifest lists are deleted after the first commit is
+/// reported and answered. Requests and the lock do not wait for the deletes.
+#[tokio::test(flavor = "multi_thread")]
+async fn orphans_are_deleted_behind_the_session() {
+    let v = HeldVault::new(never()).await;
+    let orphans = [1, 2, 3].map(|n: u8| format!("seg/{}", format!("{n:02x}").repeat(16)));
+    for name in &orphans {
+        v.backend.put_if_absent(name, b"orphan").await.unwrap();
+    }
+    let left = || async {
+        let stored = v.backend.list("seg/").await.unwrap();
+        stored.iter().filter(|s| orphans.contains(s)).count()
+    };
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    v.backend.hold(Hold::Deletes);
+    commit_keys(&mut b, distinct(1)).await;
+    v.backend.wait_held(1).await;
+    assert_eq!(v.mark().seq, 1);
+    // Each request interrupts the clean-up, which then goes on.
+    assert_eq!(in_time(b.call(put(b"later", b"x"))).await, ResponseBody::Ok);
+    v.backend.wait_held(2).await;
+    assert_eq!(in_time(b.call(RequestBody::Ping)).await, ResponseBody::Ok);
+    v.backend.wait_held(3).await;
+    assert_eq!(left().await, 3);
+    v.backend.release();
+    in_time(async {
+        while left().await > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    b.call(RequestBody::Commit).await;
+    assert_eq!(v.mark().seq, 2);
+    close(&mut b, h).await;
+
+    // The lock at once, with a delete in flight.
+    v.s.unlock(v.reopen().await).await;
+    v.backend
+        .put_if_absent(&orphans[0], b"orphan")
+        .await
+        .unwrap();
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    v.backend.hold(Hold::Deletes);
+    assert_eq!(b.call(put(b"more", b"x")).await, ResponseBody::Ok);
+    assert_eq!(
+        b.call(RequestBody::Commit).await,
+        ResponseBody::Committed { seq: 3 }
+    );
+    v.backend.wait_held(4).await;
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert_eq!(ended(h).await, EndReason::Locked);
+    v.backend.release();
+    assert_eq!(v.reopen().await.seq(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

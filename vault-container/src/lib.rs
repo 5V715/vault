@@ -129,7 +129,7 @@ fn _futures_are_send<B: backend::ContainerBackend + 'static>(
     send(engine::Container::open_with_recovery(b3, rk, None));
     send(c.commit());
     send(c.compact());
-    send(c.gc_orphans());
+    send(c.remove_orphans(std::future::pending()));
     send(c.reload());
     send(set.replicate_once(&[0u8; 32], |_: &replicate::ReplicaState| Ok(())));
     let target = backend::MemoryBackend::new();

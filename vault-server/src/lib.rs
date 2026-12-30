@@ -493,6 +493,7 @@ impl Inner {
 /// While one exists the vault is being locked at once
 /// ([`VaultServer::start_closing`]). Ends on drop, so a caller that gives up on
 /// the lock does not leave compaction switched off.
+#[must_use = "dropping it at once ends the closing at once"]
 pub struct Closing(Arc<Inner>);
 
 impl Drop for Closing {
@@ -565,12 +566,14 @@ async fn compact(inner: &Inner, force: bool) -> Result<Option<u64>, vault_contai
         tracing::info!("vault compaction abandoned");
         return Ok(None);
     };
+    // Before the deletes: they may be cut short, and the mark must not be lost then.
     inner.notify_high_water(c.high_water());
     tracing::info!(
         segments_before = st.segments,
         seq,
         "vault container compacted"
     );
+    c.remove_orphans(inner.closing()).await;
     Ok(Some(seq))
 }
 
@@ -783,7 +786,8 @@ impl VaultServer {
     /// encrypted or decrypted (at most 32 MiB) is finished first. The stored container
     /// is then the old or the compacted one, complete either way, and no write
     /// to its manifest is left in flight. Segments of an abandoned compaction
-    /// stay behind; no manifest lists them.
+    /// stay behind; no manifest lists them, and the first commit after the next
+    /// unlock, or the next compaction, removes them.
     ///
     /// A host that opens containers itself for [`VaultServer::compact_with`] uses
     /// [`VaultServer::start_closing`] instead, to cover that work as well.
@@ -875,13 +879,18 @@ impl VaultServer {
         let result = container.compact_unless(self.inner.closing()).await;
         let mark = container.high_water();
         self.inner.raise_last_high_water(mark);
+        if let Ok(Some(seq)) = &result {
+            // Before the deletes, as in `compact`.
+            self.inner.notify_high_water(mark);
+            tracing::info!(seq, "vault container compacted (locked)");
+            container.remove_orphans(self.inner.closing()).await;
+        }
+        // On every path before the lock is released.
         drop(container);
         let Some(seq) = result? else {
             tracing::info!("vault compaction abandoned (locked)");
             return Ok(None);
         };
-        self.inner.notify_high_water(mark);
-        tracing::info!(seq, "vault container compacted (locked)");
         drop(guard);
         Ok(Some(seq))
     }

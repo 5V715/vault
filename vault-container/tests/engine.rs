@@ -2,6 +2,7 @@
 
 //! Engine-level tests: commits, crash consistency, anti-rollback, compaction, GC.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -77,7 +78,7 @@ impl<B: ContainerBackend> ContainerBackend for Faulty<B> {
             return Err(Error::Io("injected crash before manifest write".into()));
         }
         if name == "manifest" && self.hang_manifest.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            pending::<()>().await;
         }
         self.inner.put_if_match(name, data, etag).await
     }
@@ -359,8 +360,8 @@ fn at_poll(mut n: usize) -> impl Future<Output = ()> + Send {
 }
 
 /// Stopped before its manifest write, a compaction changes nothing and the
-/// container stays usable; stopped after it, the compaction counts and only the
-/// deletes are left out.
+/// container stays usable; stopped after it, the compaction counts. The deletes
+/// are left to `remove_orphans`, which can be stopped as well.
 #[tokio::test]
 async fn compaction_stops_only_around_the_manifest_write() {
     let backend = MemoryBackend::new();
@@ -380,12 +381,12 @@ async fn compaction_stops_only_around_the_manifest_write() {
     assert_eq!(c.pending_len(), 1, "the batch is kept");
     assert_eq!(c.commit().await.unwrap(), mark.seq + 1);
 
-    // The memory backend never makes a write wait, so the second poll comes
-    // before the first delete.
+    // The memory backend never makes a write wait, so there is one poll only.
     let seq = c.compact_unless(at_poll(2)).await.unwrap();
     assert_eq!(seq, Some(mark.seq + 2));
     assert_eq!(c.high_water().seq, mark.seq + 2);
     assert_eq!(c.segment_ids().len(), 1);
+    c.remove_orphans(at_poll(1)).await;
     assert_eq!(backend.list("seg/").await.unwrap().len(), 5, "none deleted");
     let want = c.scan_prefix(b"");
     assert_eq!(want.len(), 4);
@@ -429,12 +430,13 @@ async fn orphan_segments_garbage_collected() {
         .await
         .unwrap();
     assert_eq!(backend.list("seg/").await.unwrap().len(), 2);
-    assert_eq!(c.gc_orphans().await.unwrap(), 1);
+    c.put(b"next", b"3").unwrap();
+    c.commit().await.unwrap();
+    c.remove_orphans(pending()).await;
     assert_eq!(
         backend.list("seg/").await.unwrap(),
         live_seg_names(&c).await
     );
-    assert_eq!(c.gc_orphans().await.unwrap(), 0);
     let hw = c.high_water();
     drop(c);
     let (c, _) = Container::open_with_recovery(backend, &rk, Some(hw))
@@ -455,7 +457,9 @@ async fn gc_refuses_when_manifest_moved() {
     b.put(b"from-b", b"1").unwrap();
     b.commit().await.unwrap();
     // a's view is stale: b's segment looks like an orphan to a, but must survive
-    assert!(matches!(a.gc_orphans().await, Err(Error::Conflict)));
+    a.put(b"from-a", b"1").unwrap();
+    assert!(matches!(a.commit().await, Err(Error::Conflict)));
+    a.remove_orphans(pending()).await;
     assert_eq!(
         backend.list("seg/").await.unwrap(),
         live_seg_names(&b).await

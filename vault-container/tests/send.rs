@@ -31,7 +31,7 @@ async fn arc_dyn_backend_runs_on_spawned_tasks() {
     let mut c = tokio::spawn(async move {
         assert_send(c.commit()).await.unwrap();
         assert_send(c.compact()).await.unwrap();
-        assert_send(c.gc_orphans()).await.unwrap();
+        assert_send(c.remove_orphans(std::future::pending())).await;
         assert_send(c.reload()).await.unwrap();
         c
     })

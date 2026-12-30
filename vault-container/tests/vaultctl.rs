@@ -257,6 +257,25 @@ fn vaultctl_init_requires_app_and_origin() {
 }
 
 #[test]
+fn put_removes_segments_that_no_manifest_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("vault");
+    assert_eq!(run(&d, &[], INIT).code, 0);
+    assert_eq!(run(&d, &[], &["put", "a", "1"]).code, 0);
+    let orphan = d.join("seg").join("01".repeat(16));
+    std::fs::write(&orphan, b"orphan").unwrap();
+    // Reading deletes nothing.
+    assert_eq!(run(&d, &[], &["get", "a"]).code, 0);
+    assert!(orphan.exists());
+    let o = run(&d, &[], &["put", "b", "2"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!orphan.exists());
+    for (key, value) in [("a", "1"), ("b", "2")] {
+        assert_eq!(run(&d, &[], &["get", key]).stdout.trim(), value);
+    }
+}
+
+#[test]
 fn wrong_passphrase_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("v");

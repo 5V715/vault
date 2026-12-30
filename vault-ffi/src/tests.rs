@@ -1514,11 +1514,14 @@ enum Hold {
     Manifest,
 }
 
-/// A vault's own backend, with reads or manifest writes held until released.
+/// A vault's own backend, with reads or manifest writes held until released. As
+/// with the local backend, a manifest write goes on when its caller is dropped.
 struct HeldBackend {
     inner: Arc<dyn ContainerBackend>,
     hold: watch::Sender<Hold>,
     held: AtomicUsize,
+    /// Manifest writes that have ended.
+    written: Arc<AtomicUsize>,
     gets: AtomicUsize,
 }
 
@@ -1526,12 +1529,22 @@ impl HeldBackend {
     fn hold(&self, kind: Hold) {
         self.hold.send_replace(kind);
     }
-    async fn pass(&self, kind: Hold) {
+    /// Completes when `kind` is not held. Takes its place when called, not when
+    /// first polled.
+    fn pass(&self, kind: Hold) -> impl Future<Output = ()> + Send + 'static {
         let mut hold = self.hold.subscribe();
-        if *hold.borrow() == kind {
+        let held = *hold.borrow() == kind;
+        if held {
             self.held.fetch_add(1, Ordering::SeqCst);
-            let _ = hold.wait_for(|h| *h != kind).await;
         }
+        async move {
+            if held {
+                let _ = hold.wait_for(|h| *h != kind).await;
+            }
+        }
+    }
+    fn written(&self) -> usize {
+        self.written.load(Ordering::SeqCst)
     }
     fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
@@ -1557,8 +1570,16 @@ impl ContainerBackend for HeldBackend {
         data: &[u8],
         etag: &Etag,
     ) -> vault_container::Result<PutOutcome> {
-        self.pass(Hold::Manifest).await;
-        self.inner.put_if_match(name, data, etag).await
+        let pass = self.pass(Hold::Manifest);
+        let (inner, written) = (self.inner.clone(), self.written.clone());
+        let (name, data, etag) = (name.to_owned(), data.to_vec(), etag.clone());
+        let write = tokio::spawn(async move {
+            pass.await;
+            let r = inner.put_if_match(&name, &data, &etag).await;
+            written.fetch_add(1, Ordering::SeqCst);
+            r
+        });
+        write.await.unwrap()
     }
     async fn delete(&self, name: &str) -> vault_container::Result<()> {
         self.inner.delete(name).await
@@ -1574,6 +1595,7 @@ fn held_handle(h: &Arc<VaultHandle>) -> (Arc<HeldBackend>, Arc<VaultHandle>) {
         inner: h.primary.clone(),
         hold: watch::Sender::new(Hold::Nothing),
         held: 0.into(),
+        written: Arc::default(),
         gets: 0.into(),
     });
     let h = VaultHandle::new(
@@ -2284,8 +2306,83 @@ async fn compact_cancelled_at_any_point_keeps_the_vault() {
             assert!(v.get(k).as_deref() == Some(&want[..]), "round {round}");
         }
     }
-    // Cancels fell on both sides of the manifest write.
+    // `after` also counts the rounds whose compaction was complete before the
+    // cancel, so this does not show that a cancel fell after the manifest write:
+    // `cancel_lands_on_both_sides_of_the_manifest_write` covers that.
     assert!(before > 0 && after > 0, "{before} before, {after} after");
+}
+
+/// A compaction cancelled during its manifest write leaves that write running.
+/// Whether it lands before or after the next commit of a container opened
+/// earlier, which also removes unlisted segments, one of the two wins and
+/// the vault is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_lands_on_both_sides_of_the_manifest_write() {
+    for lands_first in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("v");
+        let st = store();
+        let c = create(&factory(), &dir, &st).await;
+        c.handle.clone().lock().await;
+        let mut written = fill(&dir, &c.crk, 3, 100).await;
+        let open = || async {
+            let b = LocalBackend::open(&dir).await.unwrap();
+            let mark = st.state().high_water;
+            Container::open_with_crk(b, Crk::from_slice(&c.crk).unwrap(), mark)
+                .await
+                .unwrap()
+        };
+        let mut v = open().await;
+        let before = v.seq();
+        let segments = || std::fs::read_dir(dir.join("seg")).unwrap().count();
+
+        let (backend, h) = held_handle(&c.handle);
+        backend.hold(Hold::Manifest);
+        let token = CancelToken::new();
+        let call = tokio::spawn(
+            h.clone()
+                .compact_with_crk(c.crk.clone(), Some(token.clone())),
+        );
+        eventually("the manifest write", || backend.held() == 1).await;
+        token.cancel();
+        let r = prompt(call).await;
+        assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+        assert!(h.is_locked());
+        assert_eq!(backend.written(), 0, "still in flight");
+        assert_eq!(segments(), 4, "the new segment is stored");
+
+        let release = || async {
+            backend.hold(Hold::Nothing);
+            eventually("the late write ends", || backend.written() == 1).await;
+        };
+        if lands_first {
+            release().await;
+        }
+        v.put(b"r", b"raced").unwrap();
+        let r = v.commit().await;
+        v.remove_orphans(std::future::pending()).await;
+        if lands_first {
+            let r = r.unwrap_err();
+            assert!(matches!(r, vault_container::Error::Conflict), "{r:?}");
+            assert_eq!(segments(), 4, "nothing removed after a conflict");
+        } else {
+            r.unwrap();
+            written.push((b"r".to_vec(), b"raced".to_vec()));
+            assert_eq!(segments(), 4, "three, the new one, not the compaction's");
+            release().await;
+        }
+
+        let v = open().await;
+        assert_eq!(v.seq(), before + 1);
+        assert_eq!(v.segment_ids().len(), if lands_first { 1 } else { 4 });
+        for (k, want) in &written {
+            assert_eq!(v.get(k).as_ref(), Some(want));
+        }
+        drop(v);
+        let seq = h.clone().compact_with_crk(c.crk.clone(), None).await;
+        assert_eq!(seq.unwrap(), before + 2);
+        assert_eq!(segments(), 1, "nothing is left behind");
+    }
 }
 
 /// What a cancelled Kotlin coroutine does to `create`.
