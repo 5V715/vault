@@ -380,10 +380,17 @@ async fn drive(
             return EndReason::Locked;
         }
         if guard.is_none() {
-            // Locked: open the container with the approval's material, now.
-            let c = match inner.open_with(material).await {
-                Ok(c) => c,
-                Err(e) => {
+            // Locked: open the container with the approval's material, now. That
+            // reads the whole vault, so a lock at once stops it: the material and
+            // what was read are dropped (zeroized) before the lock goes on.
+            let c = match inner.unless_closing(inner.open_with(material)).await {
+                None => {
+                    drop(guard);
+                    let _ = send_notice(ch, Notice::Locked).await;
+                    return EndReason::Locked;
+                }
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
                     drop(guard);
                     tracing::warn!(session = id, error = %e, "vault unlock at approval failed");
                     let _ = respond(ch, open_id, ResponseBody::Denied).await;

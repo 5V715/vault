@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use vault_client::native::{TokioClock, TokioFactory};
 use vault_client::{CloseReason, SessionCallbacks, SessionState, SystemRng, VaultSession};
-use vault_container::backend::LocalBackend;
+use vault_container::backend::{ContainerBackend, Etag, LocalBackend, PutOutcome};
 use vault_container::engine::{Container, HighWater};
 use vault_container::{Crk, RecoveryKey};
 use vault_server::ServerError;
@@ -1504,6 +1504,214 @@ async fn lock_at_once_saves_the_state() {
         .compact_with_crk(c.crk.clone(), None)
         .await
         .unwrap();
+}
+
+/// What a [`HeldBackend`] holds back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Nothing,
+    Gets,
+    Manifest,
+}
+
+/// A vault's own backend, with reads or manifest writes held until released.
+struct HeldBackend {
+    inner: Arc<dyn ContainerBackend>,
+    hold: watch::Sender<Hold>,
+    held: AtomicUsize,
+    gets: AtomicUsize,
+}
+
+impl HeldBackend {
+    fn hold(&self, kind: Hold) {
+        self.hold.send_replace(kind);
+    }
+    async fn pass(&self, kind: Hold) {
+        let mut hold = self.hold.subscribe();
+        if *hold.borrow() == kind {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.wait_for(|h| *h != kind).await;
+        }
+    }
+    fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+    fn gets(&self) -> usize {
+        self.gets.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerBackend for HeldBackend {
+    async fn get(&self, name: &str) -> vault_container::Result<Option<(Vec<u8>, Etag)>> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.pass(Hold::Gets).await;
+        self.inner.get(name).await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> vault_container::Result<PutOutcome> {
+        self.inner.put_if_absent(name, data).await
+    }
+    async fn put_if_match(
+        &self,
+        name: &str,
+        data: &[u8],
+        etag: &Etag,
+    ) -> vault_container::Result<PutOutcome> {
+        self.pass(Hold::Manifest).await;
+        self.inner.put_if_match(name, data, etag).await
+    }
+    async fn delete(&self, name: &str) -> vault_container::Result<()> {
+        self.inner.delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> vault_container::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+}
+
+/// `h` again, opening its vault through a [`HeldBackend`].
+fn held_handle(h: &Arc<VaultHandle>) -> (Arc<HeldBackend>, Arc<VaultHandle>) {
+    let b = Arc::new(HeldBackend {
+        inner: h.primary.clone(),
+        hold: watch::Sender::new(Hold::Nothing),
+        held: 0.into(),
+        gets: 0.into(),
+    });
+    let h = VaultHandle::new(
+        h.rt.clone(),
+        h.server.clone(),
+        b.clone(),
+        h.shared.clone(),
+        None,
+    );
+    (b, h)
+}
+
+async fn stored_seq(dir: &Path, crk: &[u8]) -> u64 {
+    let b = LocalBackend::open(dir).await.unwrap();
+    Container::open_with_crk(b, Crk::from_slice(crk).unwrap(), None)
+        .await
+        .unwrap()
+        .seq()
+}
+
+/// Wait until `h` is (or no longer is) being locked at once.
+async fn wait_closing(h: &VaultHandle, want: bool) {
+    in_time(async {
+        loop {
+            let ran = h.server.unless_closing(std::future::ready(())).await;
+            if ran.is_none() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn in_time<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(T, f).await.expect("took too long")
+}
+
+/// "Compact now" is still reading the vault when the app leaves the screen:
+/// its container and key are gone once `lock_at_once` returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_at_once_stops_a_compact_with_crk_opening_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let c = create(&factory(), &dir, &store()).await;
+    c.handle.clone().lock().await;
+    let (backend, h) = held_handle(&c.handle);
+    let before = stored_seq(&dir, &c.crk).await;
+    let users = Arc::strong_count(&backend);
+
+    backend.hold(Hold::Gets);
+    let compaction = tokio::spawn(h.clone().compact_with_crk(c.crk.clone(), None));
+    eventually("the open reads", || backend.held() == 1).await;
+    in_time(h.clone().lock_at_once()).await;
+    let left = Arc::strong_count(&backend);
+    backend.hold(Hold::Nothing);
+    let r = in_time(compaction).await.unwrap();
+    assert!(matches!(r, Err(FfiError::Busy { .. })), "{r:?}");
+    assert_eq!(left, users, "a container was still being opened");
+    assert!(h.is_locked());
+    assert_eq!(stored_seq(&dir, &c.crk).await, before);
+
+    // Only while locking.
+    let seq = in_time(h.clone().compact_with_crk(c.crk.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(seq, before + 1);
+}
+
+/// The same with calls that wait for the vault while the lock does: one that
+/// came before it, and one that comes after it and never opens the vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_at_once_stops_queued_compact_with_crk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let c = create(&factory(), &dir, &store()).await;
+    c.handle.clone().lock().await;
+    let (backend, h) = held_handle(&c.handle);
+    let before = stored_seq(&dir, &c.crk).await;
+    let users = Arc::strong_count(&backend);
+
+    // Someone else's compaction has the vault, in its manifest write.
+    let shared: Arc<dyn ContainerBackend> = backend.clone();
+    let other = Container::open_with_crk(shared, Crk::from_slice(&c.crk).unwrap(), None)
+        .await
+        .unwrap();
+    backend.hold(Hold::Manifest);
+    let server = h.server.clone();
+    let other = tokio::spawn(async move { server.compact_with(other).await });
+    eventually("the manifest write", || backend.held() == 1).await;
+
+    let gets = backend.gets();
+    let ahead = tokio::spawn(h.clone().compact_with_crk(c.crk.clone(), None));
+    eventually("the first call opens", || backend.gets() > gets).await;
+    let lock = tokio::spawn(h.clone().lock_at_once());
+    wait_closing(&h, true).await;
+    let behind = tokio::spawn(h.clone().compact_with_crk(c.crk.clone(), None));
+    // Refused right away, not queued.
+    let refused = tokio::time::timeout(T, behind).await;
+    assert!(!lock.is_finished(), "waits for the manifest write");
+    backend.hold(Hold::Nothing);
+    in_time(lock).await.unwrap();
+    let left = Arc::strong_count(&backend);
+    let r = refused.expect("queued behind the lock").unwrap();
+    assert!(matches!(r, Err(FfiError::Busy { .. })), "{r:?}");
+    let r = in_time(ahead).await.unwrap();
+    assert!(matches!(r, Err(FfiError::Busy { .. })), "{r:?}");
+    assert_eq!(left, users, "a container outlived the lock");
+    assert!(h.is_locked());
+    assert_eq!(in_time(other).await.unwrap().unwrap(), Some(before + 1));
+    assert_eq!(stored_seq(&dir, &c.crk).await, before + 1);
+}
+
+/// A caller that gives up on `lock_at_once` leaves "compact now" working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_lock_at_once_leaves_compact_with_crk_working() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let c = create(&factory(), &dir, &store()).await;
+    c.handle.clone().lock().await;
+    let (backend, h) = held_handle(&c.handle);
+    let shared: Arc<dyn ContainerBackend> = backend.clone();
+    let other = Container::open_with_crk(shared, Crk::from_slice(&c.crk).unwrap(), None)
+        .await
+        .unwrap();
+    backend.hold(Hold::Manifest);
+    let server = h.server.clone();
+    let other = tokio::spawn(async move { server.compact_with(other).await });
+    eventually("the manifest write", || backend.held() == 1).await;
+    let lock = tokio::spawn(h.clone().lock_at_once());
+    wait_closing(&h, true).await;
+    lock.abort();
+    assert!(lock.await.unwrap_err().is_cancelled());
+    wait_closing(&h, false).await;
+    backend.hold(Hold::Nothing);
+    let seq = in_time(other).await.unwrap().unwrap().expect("compacted");
+    let next = in_time(h.clone().compact_with_crk(c.crk.clone(), None)).await;
+    assert_eq!(next.unwrap(), seq + 1);
 }
 
 /// Scenario A of the final review: a session's last save still in flight

@@ -19,6 +19,9 @@ struct Faulty<B> {
     inner: B,
     /// When set, every manifest `put_if_match` fails with an I/O error (nothing written).
     fail_manifest: Arc<AtomicBool>,
+    /// When set, every manifest `put_if_match` waits forever (nothing written):
+    /// its caller can only be dropped.
+    hang_manifest: Arc<AtomicBool>,
     /// Number of upcoming segment `put_if_absent` calls to answer with `Conflict`.
     seg_conflicts: Arc<AtomicUsize>,
     /// Counts segment `put_if_absent` calls that reached the inner backend.
@@ -30,6 +33,7 @@ impl<B> Faulty<B> {
         Self {
             inner,
             fail_manifest: Arc::default(),
+            hang_manifest: Arc::default(),
             seg_conflicts: Arc::default(),
             seg_puts: Arc::default(),
         }
@@ -71,6 +75,9 @@ impl<B: ContainerBackend> ContainerBackend for Faulty<B> {
     async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
         if name == "manifest" && self.fail_manifest.load(Ordering::SeqCst) {
             return Err(Error::Io("injected crash before manifest write".into()));
+        }
+        if name == "manifest" && self.hang_manifest.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         self.inner.put_if_match(name, data, etag).await
     }
@@ -295,6 +302,48 @@ async fn stats_track_live_and_dead_bytes() {
     let gone = c2.stats();
     assert_eq!(gone.live_bytes, 0);
     assert_eq!(gone.dead_ratio(), 1.0);
+}
+
+/// Polls `f` once and drops it, as when its caller is cancelled.
+async fn start_and_drop<F: Future>(f: F) {
+    let mut f = Box::pin(f);
+    let done = std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_ready()));
+    assert!(!done.await, "expected to wait for the manifest write");
+}
+
+/// A compaction or commit dropped during its manifest write, which then fails,
+/// leaves the container complete: the next commit lists every segment.
+#[tokio::test]
+async fn dropped_during_the_manifest_write_keeps_every_segment() {
+    let f = Faulty::new(MemoryBackend::new());
+    let (mut c, rk) = Container::create(f.clone(), "test-app", "https://app.example")
+        .await
+        .unwrap();
+    for k in [b"a", b"b", b"c"] {
+        c.put(k, b"1").unwrap();
+        c.commit().await.unwrap();
+    }
+    let segments = c.segment_ids().to_vec();
+
+    f.hang_manifest.store(true, Ordering::SeqCst);
+    start_and_drop(c.compact()).await;
+    assert_eq!(c.segment_ids(), segments);
+    c.put(b"d", b"1").unwrap();
+    start_and_drop(c.commit()).await;
+    assert_eq!(c.segment_ids(), segments);
+    assert_eq!(c.pending_len(), 1, "the batch is kept");
+    f.hang_manifest.store(false, Ordering::SeqCst);
+
+    c.commit().await.unwrap();
+    let hw = c.high_water();
+    drop(c);
+    let (c, _) = Container::open_with_recovery(f, &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(
+        c.scan_prefix(b""),
+        vec![kv("a", "1"), kv("b", "1"), kv("c", "1"), kv("d", "1")]
+    );
 }
 
 /// Completes at the `n`th poll.

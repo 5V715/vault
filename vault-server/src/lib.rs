@@ -53,9 +53,10 @@
 //!   mark for locked pairing); [`VaultServer::unlock`] installs a re-opened
 //!   container.
 //! - [`VaultServer::lock_abandoning_compaction`] does the same without waiting
-//!   for a running compaction. Once a compaction writes its manifest it is no
-//!   longer abandoned: that one write is waited for, so no write to the manifest
-//!   is left in flight for the next container to run into.
+//!   for a running compaction, or for an approval that is opening the container
+//!   (that session ends as [`EndReason::Locked`]). Once a compaction writes its
+//!   manifest it is no longer abandoned: that one write is waited for, so no
+//!   write to the manifest is left in flight for the next container to run into.
 //! - After a session ends the container is compacted when
 //!   [`CompactionPolicy`] says so, and only while no session is active and
 //!   nothing is staged; never on a commit path.
@@ -381,8 +382,8 @@ pub(crate) struct Inner {
     /// High-water mark of the last container this server dropped (on `lock`):
     /// an unlock never accepts an older manifest, whatever the host passes.
     last_high_water: StdMutex<Option<HighWater>>,
-    /// Running calls of [`VaultServer::lock_abandoning_compaction`]: while there
-    /// are any, no compaction starts and a running one is abandoned.
+    /// Number of [`Closing`] guards: while there are any, no compaction and no
+    /// opening of the container starts, and a running one is abandoned.
     closing: watch::Sender<usize>,
     pub approver: Arc<dyn Approver>,
     /// One approval prompt at a time.
@@ -428,6 +429,16 @@ impl Inner {
     async fn closing(&self) {
         // Fails only if the sender is gone, and `self` holds it.
         let _ = self.closing.subscribe().wait_for(|n| *n > 0).await;
+    }
+
+    /// `work`, dropped (`None`) once the vault is being locked at once; not
+    /// even started if it already is.
+    pub(crate) async fn unless_closing<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.closing() => None,
+            r = work => Some(r),
+        }
     }
 
     /// Report a new manifest mark to the host's observer, if any.
@@ -479,20 +490,14 @@ impl Inner {
     }
 }
 
-/// Counts one call in [`Inner::closing`] until dropped, so a caller that gives
-/// up on the call does not leave compaction switched off.
-struct Closing<'a>(&'a watch::Sender<usize>);
+/// While one exists the vault is being locked at once
+/// ([`VaultServer::start_closing`]). Ends on drop, so a caller that gives up on
+/// the lock does not leave compaction switched off.
+pub struct Closing(Arc<Inner>);
 
-impl<'a> Closing<'a> {
-    fn start(inner: &'a Inner) -> Self {
-        inner.closing.send_modify(|n| *n += 1);
-        Self(&inner.closing)
-    }
-}
-
-impl Drop for Closing<'_> {
+impl Drop for Closing {
     fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
+        self.0.closing.send_modify(|n| *n -= 1);
     }
 }
 
@@ -768,17 +773,39 @@ impl VaultServer {
 
     /// [`VaultServer::lock`], but a running compaction is abandoned instead of
     /// waited for, and none starts meanwhile (it rewrites the whole vault, which
-    /// can outlast the time iOS gives an app that leaves the screen).
+    /// can outlast the time iOS gives an app that leaves the screen). An approval
+    /// that is opening the container, which reads the whole vault, is stopped too:
+    /// its session ends as [`EndReason::Locked`].
     ///
-    /// Requests and approvals in progress are still waited for: they are short,
-    /// and cutting off a commit could lose an acknowledged write. So is the
-    /// manifest write of a compaction that got that far. The stored container
+    /// A request in progress is still waited for: cutting off a commit could lose
+    /// an acknowledged write. So is the manifest write of a compaction that got
+    /// that far. Work stops only where it waits for storage, so the segment being
+    /// encrypted or decrypted (at most 32 MiB) is finished first. The stored container
     /// is then the old or the compacted one, complete either way, and no write
     /// to its manifest is left in flight. Segments of an abandoned compaction
     /// stay behind; no manifest lists them.
+    ///
+    /// A host that opens containers itself for [`VaultServer::compact_with`] uses
+    /// [`VaultServer::start_closing`] instead, to cover that work as well.
     pub async fn lock_abandoning_compaction(&self) {
-        let _closing = Closing::start(&self.inner);
+        let _closing = self.start_closing();
         self.lock().await;
+    }
+
+    /// Give up compactions and the opening of the container, and let none
+    /// start, until the guard is dropped. For a host that opens containers
+    /// itself ([`VaultServer::compact_with`]): it holds the guard over
+    /// [`VaultServer::lock`] and until its own work, run in
+    /// [`VaultServer::unless_closing`], has ended.
+    pub fn start_closing(&self) -> Closing {
+        self.inner.closing.send_modify(|n| *n += 1);
+        Closing(self.inner.clone())
+    }
+
+    /// Run `work` unless a [`Closing`] guard exists; if one is made meanwhile,
+    /// `work` is dropped where it waits. `None` then.
+    pub async fn unless_closing<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        self.inner.unless_closing(work).await
     }
 
     /// Install a re-opened container (after [`VaultServer::lock`], or in place

@@ -271,6 +271,11 @@ pub struct VaultHandle {
     pub(crate) extra_ca_pem: Option<String>,
     /// One replication at a time.
     replicating: tokio::sync::Mutex<()>,
+    /// Read-held by each [`Self::compact_with_crk`] as long as it has the CRK or
+    /// a container; [`Self::lock_at_once`] takes the write side to wait for that.
+    /// Order: this before the server's container lock; `lock_at_once` holds only
+    /// one of them at a time.
+    compacting: tokio::sync::RwLock<()>,
 }
 
 impl VaultHandle {
@@ -288,6 +293,7 @@ impl VaultHandle {
             shared,
             extra_ca_pem,
             replicating: tokio::sync::Mutex::new(()),
+            compacting: tokio::sync::RwLock::new(()),
         });
         let _ = this.shared.handle.set(Arc::downgrade(&this));
         this
@@ -401,6 +407,13 @@ impl VaultHandle {
         let this = self.clone();
         self.rt
             .run_cancellable(cancel, async move {
+                // Never waited for with the CRK in hand: it is only refused while
+                // `lock_at_once` waits for the calls before this one.
+                let Ok(compacting) = this.compacting.try_read() else {
+                    return Err(this.not_compacted());
+                };
+                // Declared after the guard, so dropped before it on every path.
+                let crk = crk;
                 let key =
                     Crk::from_slice(&crk).map_err(|_| FfiError::invalid("the CRK has 32 bytes"))?;
                 drop(crk);
@@ -408,11 +421,18 @@ impl VaultHandle {
                     return Err(FfiError::busy("a session is active"));
                 }
                 let floor = this.shared.state.get().high_water;
-                let container = Container::open_with_crk(this.primary.clone(), key, floor).await?;
+                // Not started, or dropped, when the vault is being locked at once.
+                let open = Container::open_with_crk(this.primary.clone(), key, floor);
+                let Some(container) = this.server.unless_closing(open).await else {
+                    return Err(this.not_compacted());
+                };
+                let container = container?;
                 // The session check and the compaction are one step in
                 // vault-server (an approval can't slip in between); the
                 // vault stays locked whatever happens.
                 let result = this.server.compact_with(container).await;
+                // Key and container are gone; `lock_at_once` need not wait for the save.
+                drop(compacting);
                 // The new mark is saved (or kept for a retry) before this returns.
                 if flush(&this.shared.state).await.is_err() {
                     tracing::warn!("vault-ffi: saving the vault state failed; kept for a retry");
@@ -427,7 +447,7 @@ impl VaultHandle {
 
     /// Compact the container now. Needs an unlocked vault without an active
     /// session (the app uses [`Self::compact_with_crk`]). Returns the new
-    /// manifest seq.
+    /// manifest seq, or fails with `Locked` when [`Self::lock_at_once`] stopped it.
     pub async fn compact(self: Arc<Self>) -> Result<u64, FfiError> {
         let this = self.clone();
         self.rt
@@ -462,16 +482,25 @@ impl VaultHandle {
     }
 
     /// [`Self::lock`] for an app that is about to be suspended (iOS): a
-    /// compaction in progress is abandoned instead of waited for. A request, an
-    /// approval or the manifest write of a compaction in progress is still
-    /// waited for: each is short. No committed data is lost, and the state is
-    /// saved as by `lock`.
+    /// compaction in progress is abandoned instead of waited for, also one of
+    /// [`Self::compact_with_crk`] that is still opening the vault: its CRK and
+    /// container are gone when this returns, and it fails with `Busy`. An approval
+    /// that is opening the vault is stopped too; its session ends as `Locked`.
+    ///
+    /// Still waited for: a request (a commit must not be cut off), the manifest
+    /// write of a compaction, the segment being encrypted or decrypted (at most
+    /// 32 MiB), and saving the state as by `lock`. No committed data is lost.
     pub async fn lock_at_once(self: Arc<Self>) {
         let this = self.clone();
         let _ = self
             .rt
             .run(async move {
-                this.server.lock_abandoning_compaction().await;
+                let closing = this.server.start_closing();
+                this.server.lock().await;
+                // Calls that still hold the CRK give up on `closing`, wherever they
+                // are; one that starts now is refused.
+                drop(this.compacting.write().await);
+                drop(closing);
                 let _ = flush(&this.shared.state).await;
                 Ok(())
             })

@@ -570,11 +570,10 @@ impl<B: ContainerBackend> Container<B> {
                 Either::Right((ids, _)) => ids?,
             }
         };
-        let old = std::mem::take(&mut self.segments);
-        if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
-            self.segments = old;
-            return Err(e);
-        }
+        // A copy: `publish` replaces the list only once the manifest is written,
+        // so dropping this future during that write loses nothing.
+        let old = self.segments.clone();
+        self.publish(next, new_ids.clone(), &new_ids).await?;
         self.apply_pending();
         self.stored_bytes = stored;
         for id in old.iter().filter(|id| !new_ids.contains(id)) {

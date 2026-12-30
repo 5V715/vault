@@ -209,17 +209,18 @@ impl ContainerBackend for Failing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
     Nothing,
+    Gets,
     Segments,
     Manifest,
     Deletes,
 }
 
-/// Memory backend that holds one kind of write until it is released. As with
-/// the local backend, a write goes on when its caller is dropped.
+/// Memory backend that holds one kind of operation until it is released. As with
+/// the local backend, an operation goes on when its caller is dropped.
 struct Held {
     inner: MemoryBackend,
     hold: watch::Sender<Hold>,
-    /// Writes held so far.
+    /// Operations held so far.
     reached: watch::Sender<usize>,
 }
 
@@ -241,17 +242,17 @@ impl Held {
         let mut reached = self.reached.subscribe();
         tokio::time::timeout(T, reached.wait_for(|r| *r >= n))
             .await
-            .expect("no write was held")
+            .expect("nothing was held")
             .unwrap();
     }
-    async fn write<R: Send + 'static>(
+    async fn run<R: Send + 'static>(
         &self,
         kind: Hold,
         op: impl Future<Output = R> + Send + 'static,
     ) -> R {
         let mut hold = self.hold.subscribe();
         let held = *hold.borrow() == kind;
-        let write = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if held {
                 let _ = hold.wait_for(|h| *h != kind).await;
             }
@@ -260,18 +261,20 @@ impl Held {
         if held {
             self.reached.send_modify(|n| *n += 1);
         }
-        write.await.unwrap()
+        task.await.unwrap()
     }
 }
 
 #[async_trait::async_trait]
 impl ContainerBackend for Held {
     async fn get(&self, name: &str) -> CResult<Option<(Vec<u8>, Etag)>> {
-        self.inner.get(name).await
+        let (b, name) = (self.inner.clone(), name.to_owned());
+        self.run(Hold::Gets, async move { b.get(&name).await })
+            .await
     }
     async fn put_if_absent(&self, name: &str, data: &[u8]) -> CResult<PutOutcome> {
         let (b, name, data) = (self.inner.clone(), name.to_owned(), data.to_vec());
-        self.write(Hold::Segments, async move {
+        self.run(Hold::Segments, async move {
             b.put_if_absent(&name, &data).await
         })
         .await
@@ -279,14 +282,14 @@ impl ContainerBackend for Held {
     async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> CResult<PutOutcome> {
         let (b, name, data) = (self.inner.clone(), name.to_owned(), data.to_vec());
         let etag = etag.clone();
-        self.write(Hold::Manifest, async move {
+        self.run(Hold::Manifest, async move {
             b.put_if_match(&name, &data, &etag).await
         })
         .await
     }
     async fn delete(&self, name: &str) -> CResult<()> {
         let (b, name) = (self.inner.clone(), name.to_owned());
-        self.write(Hold::Deletes, async move { b.delete(&name).await })
+        self.run(Hold::Deletes, async move { b.delete(&name).await })
             .await
     }
     async fn list(&self, prefix: &str) -> CResult<Vec<String>> {
@@ -2078,4 +2081,84 @@ async fn sessions_hear_locked_after_lock_abandoning_compaction() {
     b.expect_closed().await;
     assert_eq!(ended(active).await, EndReason::Locked);
     assert_eq!(v.s.active_session(), None);
+}
+
+/// A locked vault whose approved session is reading the container (held).
+struct Opening {
+    _relay: Relay,
+    backend: Arc<Held>,
+    rec: Arc<Recorder>,
+    s: VaultServer,
+    b: Browser,
+    h: SessionHandle,
+    /// The `OpenSession` request.
+    id: u64,
+}
+
+async fn approval_opening() -> Opening {
+    let relay = relay().await;
+    let backend = Held::new();
+    let shared: SharedBackend = backend.clone();
+    let (c, rk) = Container::create(shared.clone(), APP, ORIGIN)
+        .await
+        .unwrap();
+    drop(c);
+    let (_, crk) = Container::open_with_recovery(shared.clone(), &rk, None)
+        .await
+        .unwrap();
+    let approver = Unlocker::new(crk_material(crk), false);
+    let rec = Arc::new(Recorder::default());
+    let s = VaultServer::new_locked(shared, approver, observed(&rec, never()))
+        .await
+        .unwrap();
+    let (mut b, h) = pair(&s, &relay).await;
+    backend.hold(Hold::Gets);
+    let id = open_request(&mut b, "A").await;
+    backend.wait_held(1).await;
+    Opening {
+        _relay: relay,
+        backend,
+        rec,
+        s,
+        b,
+        h,
+        id,
+    }
+}
+
+/// Opening reads the whole vault: the lock at once does not wait for it, and
+/// the approval ends as locked.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_stops_an_approval_opening_the_vault() {
+    let mut o = approval_opening().await;
+    in_time(o.s.lock_abandoning_compaction()).await;
+    assert!(o.s.is_locked());
+    assert_eq!(o.s.active_session(), None);
+    assert_eq!(o.b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    o.b.expect_closed().await;
+    assert_eq!(ended(o.h).await, EndReason::Locked);
+    o.backend.release();
+    assert!(o.s.is_locked());
+    assert_eq!(o.s.high_water().await, None, "nothing was installed");
+    assert!(o.rec.approved.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_lock_still_waits_for_an_approval_opening_the_vault() {
+    let mut o = approval_opening().await;
+    let lock = tokio::spawn({
+        let s = o.s.clone();
+        async move { s.lock().await }
+    });
+    expect_waiting(&lock).await;
+    o.backend.release();
+    in_time(lock).await.unwrap();
+    assert!(o.s.is_locked());
+    assert_eq!(
+        expect_response(&mut o.b, o.id).await,
+        ResponseBody::Approved
+    );
+    assert_eq!(o.b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    assert_eq!(*o.rec.approved.lock().unwrap(), vec![o.h.id()]);
+    assert_eq!(ended(o.h).await, EndReason::Locked);
 }
