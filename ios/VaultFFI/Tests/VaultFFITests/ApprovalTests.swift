@@ -7,7 +7,9 @@ import XCTest
 /// Approving, denying and running out of time, with a browser on the other side.
 final class ApprovalTests: XCTestCase {
   func test_approval_timeout_cancels_the_waiting_approver() async throws {
-    let vault = try await TestVault.create(in: temporaryDirectory(), approvalTimeoutSecs: 1)
+    // The limit also covers the wait for the browser's request, which takes a slow
+    // runner some time.
+    let vault = try await TestVault.create(in: temporaryDirectory(), approvalTimeoutSecs: 3)
     let (approver, listener) = (SlotApprover(), RecordingListener())
     let qr = try await StandIn().pair()
     _ = try await vault.handle.serveOffer(qr: qr, approver: approver, listener: listener)

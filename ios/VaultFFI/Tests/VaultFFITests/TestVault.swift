@@ -47,11 +47,18 @@ extension XCTestCase {
 final class RecordingListener: SessionListener, @unchecked Sendable {
   private let lock = NSLock()
   private var heard: [SessionStateFfi] = []
+  private var onMain = false
+
+  /// Whether Rust ever called on the main thread (see `MemoryStore.calledOnMain`).
+  var calledOnMain: Bool { lock.withLock { onMain } }
 
   var states: [SessionStateFfi] { lock.withLock { heard } }
 
   func onState(sessionId: UInt64, state: SessionStateFfi) throws {
-    lock.withLock { heard.append(state) }
+    lock.withLock {
+      onMain = onMain || Thread.isMainThread
+      heard.append(state)
+    }
   }
 }
 

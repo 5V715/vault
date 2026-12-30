@@ -123,6 +123,14 @@ jobs:
         run: >-
           xcodebuild build-for-testing -scheme VaultFFI -destination generic/platform=iOS
           -derivedDataPath ../build/DerivedData/VaultFFI-device CODE_SIGNING_ALLOWED=NO
+      # The app's Release build uses the package without its `#if DEBUG` parts. Not
+      # build-for-testing: the tests need those.
+      - name: the package builds in Release
+        working-directory: ios/VaultFFI
+        run: >-
+          xcodebuild build -scheme VaultFFI -configuration Release
+          -destination generic/platform=iOS
+          -derivedDataPath ../build/DerivedData/VaultFFI-release CODE_SIGNING_ALLOWED=NO
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ios-ffi-files

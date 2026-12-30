@@ -18,6 +18,8 @@ final class LockTests: XCTestCase {
     }
   }
 
+  /// The main thread is free while the test waits, so this cannot hang by itself. What
+  /// would deadlock with a blocked one is a call to it from Rust: there is none.
   @MainActor
   func test_lock_from_the_main_thread_does_not_deadlock() async throws {
     let running = try await RunningSession.start(in: temporaryDirectory())
@@ -27,9 +29,12 @@ final class LockTests: XCTestCase {
     await running.vault.handle.lockAtOnce()
     MainActor.assertIsolated()
     XCTAssertTrue(running.vault.handle.isLocked())
-    // The commit's mark is saved by now, and never from the main thread.
+    // The commit's mark is saved by now.
     XCTAssertGreaterThan(running.vault.store.saves, saves)
+    let listener = running.listener
+    try await eventually("the session's end") { listener.states.count == 2 }
     XCTAssertFalse(running.vault.store.calledOnMain)
+    XCTAssertFalse(listener.calledOnMain)
   }
 }
 

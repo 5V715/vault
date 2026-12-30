@@ -49,23 +49,58 @@ final class SecretDataTests: XCTestCase {
     let created = try await factory.create(
       dir: temporaryDirectory().appendingPathComponent("v").path, appId: "todo",
       origin: "https://todo.example", store: MemoryStore())
-    var dumped = ""
-    dump(created, to: &dumped)
-    var dumpedInside = ""
-    dump(["vault": Optional(created)], to: &dumpedInside)
-    let texts = [
-      "\(created)", String(describing: created), String(reflecting: created),
-      "\([created])", "\(Optional(created) as Any)", dumped, dumpedInside,
-    ]
     // Of the keys only the fact that they appear is reported, never the text.
     let groups = created.recoveryKey.split(separator: "-")
-    for (i, text) in texts.enumerated() {
+    for (i, text) in texts(of: created).enumerated() {
       XCTAssertTrue(text.contains("CreatedVault(<redacted>)"), "text \(i)")
       XCTAssertFalse(groups.contains { text.contains($0) }, "recovery key in text \(i)")
       XCTAssertFalse(text.contains("bytes"), "key data in text \(i)")
     }
     XCTAssertEqual(Mirror(reflecting: created).children.count, 0)
   }
+
+  func test_replica_target_never_shows_its_credentials() {
+    let targets: [(ReplicaTarget, String)] = [
+      (.local(path: "/sesame"), "local"),
+      (
+        .s3(
+          endpoint: "https://sesame.example", region: "sesame", bucket: "sesame", prefix: "sesame",
+          accessKeyId: "sesame", secretAccessKey: "sesame", pathStyle: true), "s3"
+      ),
+      (.webDav(url: "https://u:sesame@dav.example/", user: "sesame", password: "sesame"), "webDav"),
+    ]
+    for (target, name) in targets {
+      // The app passes targets in a NamedReplica, which has no description of its own.
+      let named = NamedReplica(id: "r1", target: target)
+      for (i, text) in (texts(of: target) + texts(of: named)).enumerated() {
+        XCTAssertTrue(text.contains("ReplicaTarget.\(name)(<redacted>)"), "\(name), text \(i)")
+        XCTAssertFalse(text.contains("sesame"), "\(name), text \(i)")
+      }
+      XCTAssertEqual(Mirror(reflecting: target).children.count, 0)
+    }
+  }
+
+  func test_approval_never_shows_its_key() {
+    let approval = ApprovalFfi.approve(crk: Data(repeating: 0xA5, count: 32))
+    for (i, text) in texts(of: approval).enumerated() {
+      XCTAssertTrue(text.contains("ApprovalFfi.approve(<redacted>)"), "text \(i)")
+      XCTAssertFalse(text.contains("165") || text.contains("bytes"), "text \(i)")
+    }
+    XCTAssertEqual(Mirror(reflecting: approval).children.count, 0)
+    XCTAssertEqual("\(ApprovalFfi.deny)", "ApprovalFfi.deny")
+  }
+}
+
+/// `value` interpolated, converted and dumped, alone and inside other values.
+private func texts<T>(of value: T) -> [String] {
+  var dumped = ""
+  dump(value, to: &dumped)
+  var dumpedInside = ""
+  dump(["key": Optional(value)], to: &dumpedInside)
+  return [
+    "\(value)", String(describing: value), String(reflecting: value),
+    "\([value])", "\(Optional(value) as Any)", dumped, dumpedInside,
+  ]
 }
 
 /// The buffers seen just before they were freed.
