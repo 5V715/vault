@@ -772,6 +772,11 @@ async fn check_chain_inner(
 /// target; if a replica in `replicas` has the same id the target would alias a
 /// replica, and restore fails with [`Error::Conflict`] before touching anything. Fails with [`Error::Crypto`] if the recovery key opens
 /// no replica, [`Error::Format`] if no replica holds a complete chain.
+///
+/// `target` must be local storage for now. If its manifest write lands but is
+/// reported as failed (a proxy that resends a PUT to S3 or WebDAV can cause this),
+/// the copied files are deleted and the manifest stays: the restore has to be
+/// started again on another empty target. The replicas are only read.
 pub async fn restore(
     replicas: &[(ReplicaId, Arc<dyn ContainerBackend>)],
     rk: &RecoveryKey,
