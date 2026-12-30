@@ -1986,41 +1986,102 @@ async fn cancel_after_completion_changes_nothing() {
         .await;
 }
 
+/// The cancel points are spread over (and past) the time one compaction takes.
+/// That is measured again every few rounds, by a compaction that runs to its
+/// end: it also leaves one segment, and with many, opening them would take up
+/// all the time before the cancel. A container opened before each round commits
+/// right after the cancel, so it races a manifest write that the cancelled
+/// compaction left running: one of the two wins, and nothing committed is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_cancelled_at_any_point_keeps_the_vault() {
+    const ROUNDS: u32 = 40;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("v");
     let f = factory();
     let st = store();
     let c = create(&f, &dir, &st).await;
     drop(c.handle);
-    let written = fill(&dir, &c.crk, 16, 50_000).await;
+    let mut written = fill(&dir, &c.crk, 2, 2_000).await;
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
-    let mut cancelled = 0;
-    for round in 0..40u64 {
+    let open = || async {
+        let b = LocalBackend::open(&dir).await.unwrap();
+        let mark = st.state().high_water;
+        Container::open_with_crk(b, Crk::from_slice(&c.crk).unwrap(), mark).await
+    };
+    let mut whole = Duration::ZERO;
+    let (mut before, mut after) = (0, 0);
+    for round in 0..ROUNDS {
+        if round % 4 == 0 {
+            let start = std::time::Instant::now();
+            h.clone()
+                .compact_with_crk(c.crk.clone(), None)
+                .await
+                .unwrap();
+            whole = start.elapsed();
+        }
+        let mut v = open().await.unwrap();
         let token = CancelToken::new();
         let call = tokio::spawn(
             h.clone()
                 .compact_with_crk(c.crk.clone(), Some(token.clone())),
         );
-        tokio::time::sleep(Duration::from_millis(round * 2)).await;
+        // Early and late points in turn, from 0 to twice `whole`.
+        tokio::time::sleep(whole * (round * 17 % ROUNDS) * 2 / ROUNDS).await;
         token.cancel();
-        match prompt(call).await {
-            Ok(_) => {}
-            Err(FfiError::Cancelled { .. }) => cancelled += 1,
+        let compacted = match prompt(call).await {
+            Ok(_) => true,
+            Err(FfiError::Cancelled { .. }) => false,
+            Err(e) => panic!("round {round}: {e:?}"),
+        };
+        assert!(h.is_locked());
+
+        let (key, value) = (vec![b'r', round as u8], vec![round as u8; 100]);
+        v.put(&key, &value).unwrap();
+        match v.commit().await {
+            Ok(_) => {
+                assert!(!compacted, "round {round}: committed on an old manifest");
+                before += 1;
+                written.push((key, value));
+            }
+            Err(vault_container::Error::Conflict) => after += 1,
             Err(e) => panic!("round {round}: {e:?}"),
         }
-        assert!(h.is_locked());
-        let b = LocalBackend::open(&dir).await.unwrap();
-        let mark = st.state().high_water;
-        let v = Container::open_with_crk(b, Crk::from_slice(&c.crk).unwrap(), mark)
+        let v = open()
             .await
             .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
         for (k, want) in &written {
             assert!(v.get(k).as_deref() == Some(&want[..]), "round {round}");
         }
     }
-    assert!(cancelled > 0);
+    // Cancels fell on both sides of the manifest write.
+    assert!(before > 0 && after > 0, "{before} before, {after} after");
+}
+
+/// What a cancelled Kotlin coroutine does to `create`.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_dropped_at_any_point_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let mut dropped = Vec::new();
+    for round in 0..200u64 {
+        let dir = tmp.path().join(format!("v{round}"));
+        let st = store();
+        let call = tokio::spawn({
+            let (f, dir, st) = (f.clone(), path_str(&dir), st.clone());
+            async move { f.create(dir, APP.into(), ORIGIN.into(), st).await }
+        });
+        tokio::time::sleep(Duration::from_micros(round * 20)).await;
+        call.abort();
+        if call.await.is_err() {
+            dropped.push((round, dir, st));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dropped.is_empty());
+    for (round, dir, st) in dropped {
+        // Once the state is saved, the vault is complete.
+        assert!(st.seq().is_some() || !dir.exists(), "round {round}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

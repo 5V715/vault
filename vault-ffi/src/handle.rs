@@ -376,8 +376,11 @@ impl VaultHandle {
     /// `Rollback` if the container is older than the saved mark. Returns the
     /// new manifest seq. Kotlin wipes its `ByteArray` right after the call.
     ///
-    /// `cancel` stops it (`Cancelled`): the CRK is dropped and the vault is as
-    /// before, or already compacted if the new manifest was being written.
+    /// `cancel` stops it (`Cancelled`): the CRK is dropped and the vault stays
+    /// locked. It is as before or already compacted: the write of the new
+    /// manifest may even complete just after this returned. A session that
+    /// opened the vault in between gets `Conflict` on its commits; lock and
+    /// open the vault again then ([`CancelToken`]).
     #[uniffi::method(default(cancel = None))]
     pub async fn compact_with_crk(
         self: Arc<Self>,
@@ -544,7 +547,9 @@ impl VaultHandle {
     /// than, or forks from, the saved high-water mark.
     ///
     /// `cancel` stops it (`Cancelled`); another replication can start at once.
-    /// What was uploaded stays, and the next replication completes it.
+    /// What was uploaded stays, and a request already sent (or one file write
+    /// of a local replica) may still complete; the next replication does the
+    /// rest.
     #[uniffi::method(default(cancel = None))]
     pub async fn replicate(
         self: Arc<Self>,

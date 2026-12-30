@@ -100,7 +100,9 @@ struct RemoveOnDrop {
 /// Removes `path` and all in it. A cancelled call can leave one file write
 /// running (blocking work is not aborted), and a file it adds meanwhile makes
 /// the removal fail: try again until that write is done. Once the directory is
-/// gone, a late write fails, as it does not create directories.
+/// gone, a late write fails: `LocalBackend` creates directories only when it is
+/// opened (so create and restore open it with `open_blocking`, which an abort
+/// can't leave running).
 fn remove_dir(path: &Path) {
     for _ in 0..100 {
         match std::fs::remove_dir_all(path) {
@@ -253,7 +255,7 @@ impl VaultFactory {
                     keep_empty: existed,
                     armed: true,
                 };
-                let backend: SharedBackend = Arc::new(LocalBackend::open(&path).await?);
+                let backend: SharedBackend = Arc::new(LocalBackend::open_blocking(&path)?);
                 let (c, rk) = Container::create(backend.clone(), &app_id, &origin).await?;
                 let crk = c.crk().to_bytes();
                 let mk = c.crk().subkeys().manifest;
@@ -337,8 +339,7 @@ impl VaultFactory {
                     armed: true,
                 };
                 let report = {
-                    // Not the async `open`: aborted, it would go on and could
-                    // create the directory again after its removal.
+                    // Not the async `open`: see `remove_dir`.
                     let target = LocalBackend::open_blocking(&staging)?;
                     restore(
                         &[(ReplicaId(source_id), src)],
