@@ -19,10 +19,7 @@ comparison, serve them over the relay, and replicate to S3 or WebDAV.
    idle timeout.
 2. A session works for as long as the vault app is on screen: idle timer disabled, screen dimmed by the
    app after a short time without touches, brightness restored on touch, end or leaving.
-3. Leaving the app or locking the phone: a pending approval is denied at once. An active session gets
-   the UIApplication background-task grace (about 30 s, whatever iOS grants); back in time, it goes on.
-   Otherwise the vault locks, wipes the CRK and ends the session before iOS suspends the app. With
-   "Lock when the phone locks" on (default), a phone lock skips the grace.
+3. Leaving the app or locking the phone locks every vault at once and ends the session (owner decision 1).
 4. The relay protocol, container format and replicas are unchanged: a vault can move between Android
    and iPhone through a replica and the recovery key.
 
@@ -43,7 +40,7 @@ iPad layout beyond what SwiftUI gives, Apple Watch, iCloud sync, push notificati
 | Option | Verdict |
 |---|---|
 | App in the foreground, screen kept awake | **Stage 1.** The only supported way to stay connected without a time limit. |
-| UIApplication background task | **Stage 1.** Short grace for quick app switches. |
+| UIApplication background task | About 30 s. **Stage 1** uses it only to finish locking and backups, never to keep a session. |
 | **Session resume** | **Stage 2, recommended.** Does not keep the connection; makes losing it cheap. Also repairs Wi-Fi to mobile switches and relay restarts, which end sessions on Android today. |
 | BGContinuedProcessingTask (iOS 26) | **Device experiment only.** Meant for finite work with progress, not an open session. Apple called pausing on a locked device a bug, said it should be fixed in 26.1; a developer still saw it on 26.2 beta 3. May serve replication, which is finite work. |
 | Silent or visible push to wake the app | Rejected for now. Needs an APNs key on a server and tells Apple when the vault is wanted. |
@@ -97,11 +94,11 @@ the encryption export declaration come with the store step.
 
 ## Testing
 VaultCore unit tests; simulator tests for storage, lifecycle and pairing. Only on a real iPhone (manual
-checklist): Secure Enclave, Face ID, camera, grace period, dimming, background replication, and the
+checklist): Secure Enclave, Face ID, camera, locking on leaving, dimming, background replication, and the
 BGContinuedProcessingTask experiment.
 
 ## Risks
-- iOS gives no exact grace time: lock on the expiration handler, never on an assumed 30 s.
+- iOS gives no exact background time: if it ends before locking finished, the app ends its own process.
 - UniFFI async cancellation in Swift must deny approvals as in Kotlin: test first.
 - App Review may question a foreground-only server: explain pairing in the review notes with a demo.
 
