@@ -78,8 +78,8 @@ jobs:
 
   # vault-ffi for the iPhone app (ios/): static libraries for the iPhone and the
   # simulator in one XCFramework, the Swift bindings generated from them, and the
-  # Swift package's tests on a simulated iPhone. Xcode and the simulator are pinned
-  # in ios/toolchain.env. Nothing is signed.
+  # Swift package's tests on a simulated iPhone, paired with the browser stand-in.
+  # Xcode and the simulator are pinned in ios/toolchain.env. Nothing is signed.
   ios-ffi:
     runs-on: macos-26
     timeout-minutes: 45
@@ -102,6 +102,19 @@ jobs:
             find VaultFFI.xcframework -type f -exec stat -f '%z %N' {} +
             find VaultFFI.xcframework -type f -exec shasum -a 256 {} +
           } | tee VaultFFI-files.txt
+      # The browser of the Swift pairing tests, as in android-emulator. The
+      # simulator shares the Mac's loopback, so nothing is forwarded.
+      - name: build the browser stand-in
+        run: cargo build --locked -p vault-client --example browser_stand_in
+      - name: start the browser stand-in (relay 127.0.0.1:47100, control 127.0.0.1:47101)
+        run: |
+          nohup target/debug/examples/browser_stand_in 47100 47101 > "$RUNNER_TEMP/stand-in.log" 2>&1 &
+          for _ in $(seq 50); do
+            curl -fsS http://127.0.0.1:47101/healthz && exit 0
+            sleep 0.2
+          done
+          cat "$RUNNER_TEMP/stand-in.log"
+          exit 1
       - name: Swift tests on the simulator
         run: ios/ci/test.sh ios/VaultFFI VaultFFI
       # The tests above use only the simulator's library. This links the iPhone's.
@@ -119,7 +132,9 @@ jobs:
         if: failure()
         with:
           name: ios-ffi-xcresult
-          path: ios/build/*.xcresult
+          path: |
+            ios/build/*.xcresult
+            ${{ runner.temp }}/stand-in.log
           if-no-files-found: ignore
 
   # The Android app (android/): JVM tests, lint, the debug APK and the unsigned

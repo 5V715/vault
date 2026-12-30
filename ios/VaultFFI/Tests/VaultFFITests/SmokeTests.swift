@@ -9,7 +9,7 @@ final class SmokeTests: XCTestCase {
   func test_create_lock_and_reopen() async throws {
     let dir = try temporaryDirectory().appendingPathComponent("v").path
     let store = MemoryStore()
-    let factory = try VaultFactory(config: config())
+    let factory = try VaultFactory(config: .test())
 
     let crk = try await createAndLock(factory, dir: dir, store: store)
 
@@ -27,7 +27,7 @@ final class SmokeTests: XCTestCase {
 
   func test_errors_arrive_as_cases() async throws {
     let dir = try temporaryDirectory().path
-    let factory = try VaultFactory(config: config())
+    let factory = try VaultFactory(config: .test())
     do {
       _ = try await factory.open(dir: dir, store: MemoryStore())
       XCTFail("opened an empty directory")
@@ -37,7 +37,7 @@ final class SmokeTests: XCTestCase {
   }
 
   func test_extra_ca_is_checked() throws {
-    XCTAssertThrowsError(try VaultFactory(config: config(extraCaPem: "not a certificate"))) {
+    XCTAssertThrowsError(try VaultFactory(config: .test(extraCaPem: "not a certificate"))) {
       guard case FfiError.Tls = $0 else { return XCTFail("unexpected error: \($0)") }
     }
   }
@@ -54,18 +54,5 @@ final class SmokeTests: XCTestCase {
     await created.handle.lock()
     XCTAssertTrue(created.handle.isLocked())
     return created.crk
-  }
-
-  private func config(extraCaPem: String? = nil) -> FactoryConfig {
-    FactoryConfig(extraCaPem: extraCaPem, approvalTimeoutSecs: 60, idleTimeoutSecs: nil)
-  }
-
-  /// A new, empty directory, removed after the test.
-  private func temporaryDirectory() throws -> URL {
-    let dir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("vault-ffi-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-    return dir
   }
 }
