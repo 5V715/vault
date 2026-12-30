@@ -51,7 +51,8 @@ private struct RunningSession: Sendable {
     let (approver, listener) = (SlotApprover(), RecordingListener())
     let qr = try await standIn.pair()
     _ = try await vault.handle.serveOffer(qr: qr, approver: approver, listener: listener)
-    approver.slot.answer(.approve(crk: vault.crk.withUnsafeBytes(SecretData.copy)))
+    try await eventually("the prompt") { approver.requests.count == 1 }
+    approver.slot.approve(crk: vault.crkCopy(), with: vault.handle)
     _ = try await standIn.ok("/confirm")
     _ = try await standIn.reached("active")
     try await eventually("the listener") { listener.states == [.active] }

@@ -12,6 +12,9 @@ struct TestVault: Sendable {
   let crk: Data
   let manifestKey: Data
 
+  /// The CRK as the app holds it for one answer.
+  func crkCopy() -> Data { crk.withUnsafeBytes(SecretData.copy) }
+
   /// Creates the vault in `root`/v; it is unlocked.
   static func create(in root: URL, approvalTimeoutSecs: UInt64 = 60) async throws -> TestVault {
     let factory = try VaultFactory(config: .test(approvalTimeoutSecs: approvalTimeoutSecs))
@@ -110,7 +113,9 @@ final class Call<T: Sendable>: @unchecked Sendable {
   /// The result; throws `TimedOut` if there is none after `seconds`.
   func value(within seconds: Double) async throws -> T {
     try await eventually("the call's end", within: seconds) { self.isFinished }
-    guard let ended = lock.withLock({ self.outcome }) else { throw TimedOut(what: "the call's end") }
+    guard let ended = lock.withLock({ self.outcome }) else {
+      throw TimedOut(what: "the call's end")
+    }
     return try ended.get()
   }
 }
