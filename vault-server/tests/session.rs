@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use vault_container::Crk;
 use vault_container::Result as CResult;
@@ -199,6 +199,98 @@ impl ContainerBackend for Failing {
     }
     async fn delete(&self, name: &str) -> CResult<()> {
         self.inner.delete(name).await
+    }
+    async fn list(&self, prefix: &str) -> CResult<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+}
+
+/// What a [`Held`] backend holds back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    Nothing,
+    Gets,
+    Segments,
+    Manifest,
+    Deletes,
+}
+
+/// Memory backend that holds one kind of operation until it is released. As with
+/// the local backend, an operation goes on when its caller is dropped.
+struct Held {
+    inner: MemoryBackend,
+    hold: watch::Sender<Hold>,
+    /// Operations held so far.
+    reached: watch::Sender<usize>,
+}
+
+impl Held {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryBackend::new(),
+            hold: watch::Sender::new(Hold::Nothing),
+            reached: watch::Sender::new(0),
+        })
+    }
+    fn hold(&self, kind: Hold) {
+        self.hold.send_replace(kind);
+    }
+    fn release(&self) {
+        self.hold(Hold::Nothing);
+    }
+    async fn wait_held(&self, n: usize) {
+        let mut reached = self.reached.subscribe();
+        tokio::time::timeout(T, reached.wait_for(|r| *r >= n))
+            .await
+            .expect("nothing was held")
+            .unwrap();
+    }
+    async fn run<R: Send + 'static>(
+        &self,
+        kind: Hold,
+        op: impl Future<Output = R> + Send + 'static,
+    ) -> R {
+        let mut hold = self.hold.subscribe();
+        let held = *hold.borrow() == kind;
+        let task = tokio::spawn(async move {
+            if held {
+                let _ = hold.wait_for(|h| *h != kind).await;
+            }
+            op.await
+        });
+        if held {
+            self.reached.send_modify(|n| *n += 1);
+        }
+        task.await.unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerBackend for Held {
+    async fn get(&self, name: &str) -> CResult<Option<(Vec<u8>, Etag)>> {
+        let (b, name) = (self.inner.clone(), name.to_owned());
+        self.run(Hold::Gets, async move { b.get(&name).await })
+            .await
+    }
+    async fn put_if_absent(&self, name: &str, data: &[u8]) -> CResult<PutOutcome> {
+        let (b, name, data) = (self.inner.clone(), name.to_owned(), data.to_vec());
+        self.run(Hold::Segments, async move {
+            b.put_if_absent(&name, &data).await
+        })
+        .await
+    }
+    async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> CResult<PutOutcome> {
+        let (b, name, data) = (self.inner.clone(), name.to_owned(), data.to_vec());
+        let etag = etag.clone();
+        self.run(Hold::Manifest, async move {
+            b.put_if_match(&name, &data, &etag).await
+        })
+        .await
+    }
+    async fn delete(&self, name: &str) -> CResult<()> {
+        let (b, name) = (self.inner.clone(), name.to_owned());
+        self.run(Hold::Deletes, async move { b.delete(&name).await })
+            .await
     }
     async fn list(&self, prefix: &str) -> CResult<Vec<String>> {
         self.inner.list(prefix).await
@@ -1725,4 +1817,426 @@ async fn compact_with_is_atomic_against_sessions() {
     assert_eq!(rec.marks.lock().unwrap().last().unwrap().seq, seq);
     let c = reopen().await;
     assert_eq!((c.seq(), c.stats().segments), (seq, 1));
+}
+
+// ---------- lock_abandoning_compaction ----------
+
+/// A vault on a [`Held`] backend with an observer.
+struct HeldVault {
+    relay: Relay,
+    backend: Arc<Held>,
+    rec: Arc<Recorder>,
+    s: VaultServer,
+    rk: vault_container::RecoveryKey,
+}
+
+/// Never compacts on its own.
+fn never() -> ServerConfig {
+    policy(usize::MAX, 2.0, usize::MAX)
+}
+
+impl HeldVault {
+    async fn new(config: ServerConfig) -> Self {
+        let backend = Held::new();
+        let rec = Arc::new(Recorder::default());
+        let (s, rk) = server_on(backend.clone(), Auto::new(true), observed(&rec, config)).await;
+        Self {
+            relay: relay().await,
+            backend,
+            rec,
+            s,
+            rk,
+        }
+    }
+
+    /// Eight commits, then the session closes: its automatic compaction (the
+    /// policy asks for it from two segments on) runs into `hold`. Returns the
+    /// session, whose task runs that compaction, and the mark before it.
+    async fn compacting(hold: Hold) -> (Self, SessionHandle, u64) {
+        let v = Self::new(policy(2, 1.0, usize::MAX)).await;
+        let (mut b, h) = open(&v.s, &v.relay, "A").await;
+        commit_keys(&mut b, distinct(8)).await;
+        let before = v.mark().seq;
+        v.backend.hold(hold);
+        assert_eq!(b.call(RequestBody::Close).await, ResponseBody::Ok);
+        v.backend.wait_held(1).await;
+        (v, h, before)
+    }
+
+    /// The last mark the host saw.
+    fn mark(&self) -> vault_container::engine::HighWater {
+        *self.rec.marks.lock().unwrap().last().unwrap()
+    }
+
+    async fn reopen(&self) -> vault_server::VaultContainer {
+        let backend: SharedBackend = self.backend.clone();
+        Container::open_with_recovery(backend, &self.rk, Some(self.mark()))
+            .await
+            .unwrap()
+            .0
+    }
+
+    /// The stored container is at `seq`, which is what the host saw last, holds
+    /// `want`, and takes new commits.
+    async fn expect_stored(&self, seq: u64, want: &[(Vec<u8>, Vec<u8>)]) {
+        assert_eq!(self.mark().seq, seq);
+        let mut c = self.reopen().await;
+        assert_eq!(c.seq(), seq);
+        assert_eq!(c.scan_prefix(b""), want);
+        c.put(b"later", b"x").unwrap();
+        assert_eq!(c.commit().await.unwrap(), seq + 1);
+    }
+}
+
+/// Poll `f` once: it takes its place in the queue for the container.
+async fn enqueue<F: Future + Unpin>(f: &mut F) {
+    let done = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *f).poll(cx).is_ready())
+    })
+    .await;
+    assert!(!done, "expected to wait for the container");
+}
+
+async fn in_time<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(T, f).await.expect("took too long")
+}
+
+/// Fails if `task` ends although what it must wait for is still held.
+async fn expect_waiting<R>(task: &tokio::task::JoinHandle<R>) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished(), "did not wait");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_does_not_wait_for_it() {
+    let (v, h, before) = HeldVault::compacting(Hold::Segments).await;
+    // Returns although the compaction's segment is never written meanwhile.
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert!(v.s.is_locked());
+    assert_eq!(ended(h).await, EndReason::Closed);
+    // The segment lands late: no manifest lists it.
+    v.backend.release();
+    v.expect_stored(before, &distinct(8)).await;
+}
+
+/// The new manifest may land once its write has started, so the lock waits for
+/// that one write. Otherwise the next session could open the old manifest, and
+/// every commit of it would fail once the new one landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_finishes_a_started_manifest_write() {
+    let (v, h, before) = HeldVault::compacting(Hold::Manifest).await;
+    let s = v.s.clone();
+    let lock = tokio::spawn(async move { s.lock_abandoning_compaction().await });
+    expect_waiting(&lock).await;
+    v.backend.release();
+    in_time(lock).await.unwrap();
+    assert!(v.s.is_locked());
+    assert_eq!(ended(h).await, EndReason::Closed);
+    v.expect_stored(before + 1, &distinct(8)).await;
+}
+
+/// The compaction is committed, only old segments are left to delete: the lock
+/// does not wait for that, and the host still learns the new mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_reports_a_committed_compaction() {
+    let (v, h, before) = HeldVault::compacting(Hold::Deletes).await;
+    assert_eq!(v.mark().seq, before + 1, "reported before the first delete");
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert!(v.s.is_locked());
+    assert_eq!(ended(h).await, EndReason::Closed);
+    v.backend.release();
+    v.expect_stored(before + 1, &distinct(8)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_stops_compact_with() {
+    let v = HeldVault::new(never()).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    close(&mut b, h).await;
+    v.s.lock().await;
+    let before = v.mark().seq;
+    let c = v.reopen().await;
+    v.backend.hold(Hold::Segments);
+    let s = v.s.clone();
+    let compaction = tokio::spawn(async move { s.compact_with(c).await });
+    v.backend.wait_held(1).await;
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert_eq!(in_time(compaction).await.unwrap().unwrap(), None);
+    assert!(v.s.is_locked());
+    v.backend.release();
+    v.expect_stored(before, &distinct(3)).await;
+}
+
+/// The same for the host's "compact now" on a locked vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_with_reports_its_mark_before_the_deletes() {
+    let v = HeldVault::new(never()).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    close(&mut b, h).await;
+    v.s.lock().await;
+    let before = v.mark().seq;
+    let c = v.reopen().await;
+    v.backend.hold(Hold::Deletes);
+    let s = v.s.clone();
+    let compaction = tokio::spawn(async move { s.compact_with(c).await });
+    v.backend.wait_held(1).await;
+    assert_eq!(v.mark().seq, before + 1);
+    in_time(v.s.lock_abandoning_compaction()).await;
+    let seq = in_time(compaction).await.unwrap().unwrap();
+    assert_eq!(seq, Some(before + 1));
+    v.backend.release();
+    v.expect_stored(before + 1, &distinct(3)).await;
+}
+
+/// Segments that no manifest lists are deleted after the first commit is
+/// reported and answered. Requests and the lock do not wait for the deletes.
+#[tokio::test(flavor = "multi_thread")]
+async fn orphans_are_deleted_behind_the_session() {
+    let v = HeldVault::new(never()).await;
+    let orphans = [1, 2, 3].map(|n: u8| format!("seg/{}", format!("{n:02x}").repeat(16)));
+    for name in &orphans {
+        v.backend.put_if_absent(name, b"orphan").await.unwrap();
+    }
+    let left = || async {
+        let stored = v.backend.list("seg/").await.unwrap();
+        stored.iter().filter(|s| orphans.contains(s)).count()
+    };
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    v.backend.hold(Hold::Deletes);
+    commit_keys(&mut b, distinct(1)).await;
+    v.backend.wait_held(1).await;
+    assert_eq!(v.mark().seq, 1);
+    // Each request interrupts the clean-up, which then goes on.
+    assert_eq!(in_time(b.call(put(b"later", b"x"))).await, ResponseBody::Ok);
+    v.backend.wait_held(2).await;
+    assert_eq!(in_time(b.call(RequestBody::Ping)).await, ResponseBody::Ok);
+    v.backend.wait_held(3).await;
+    assert_eq!(left().await, 3);
+    v.backend.release();
+    in_time(async {
+        while left().await > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    b.call(RequestBody::Commit).await;
+    assert_eq!(v.mark().seq, 2);
+    close(&mut b, h).await;
+
+    // The lock at once, with a delete in flight.
+    v.s.unlock(v.reopen().await).await;
+    v.backend
+        .put_if_absent(&orphans[0], b"orphan")
+        .await
+        .unwrap();
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    v.backend.hold(Hold::Deletes);
+    assert_eq!(b.call(put(b"more", b"x")).await, ResponseBody::Ok);
+    assert_eq!(
+        b.call(RequestBody::Commit).await,
+        ResponseBody::Committed { seq: 3 }
+    );
+    v.backend.wait_held(4).await;
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert_eq!(ended(h).await, EndReason::Locked);
+    v.backend.release();
+    assert_eq!(v.reopen().await.seq(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_compaction_starts_while_locking_at_once() {
+    let v = HeldVault::new(never()).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    close(&mut b, h).await;
+    // The first compaction holds the container (its manifest write is waited
+    // for), a second one and then the lock queue behind it.
+    v.backend.hold(Hold::Manifest);
+    let s = v.s.clone();
+    let first = tokio::spawn(async move { s.compact_now().await });
+    v.backend.wait_held(1).await;
+    let mut second = Box::pin(v.s.compact_now());
+    enqueue(&mut second).await;
+    let mut lock = Box::pin(v.s.lock_abandoning_compaction());
+    enqueue(&mut lock).await;
+    v.backend.release();
+    let (second, ()) = in_time(async { tokio::join!(second, lock) }).await;
+    let seq = in_time(first).await.unwrap().unwrap().expect("compacted");
+    assert_eq!(second.unwrap(), None, "started while locking");
+    assert!(v.s.is_locked());
+    assert_eq!(v.reopen().await.seq(), seq);
+
+    // Only while locking: afterwards the vault compacts again.
+    v.s.unlock(v.reopen().await).await;
+    assert_eq!(in_time(v.s.compact_now()).await.unwrap(), Some(seq + 1));
+}
+
+/// An acknowledged write is never lost: a commit in progress is waited for, and
+/// the compaction queued behind it does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_in_progress_finishes_before_locking_at_once() {
+    let v = HeldVault::new(policy(2, 1.0, usize::MAX)).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    let before = v.mark().seq;
+    assert_eq!(b.call(put(b"last", b"kept")).await, ResponseBody::Ok);
+    v.backend.hold(Hold::Manifest);
+    b.send(RequestBody::Commit).await;
+    v.backend.wait_held(1).await;
+    let mut compaction = Box::pin(v.s.compact_now());
+    enqueue(&mut compaction).await;
+    let mut lock = Box::pin(v.s.lock_abandoning_compaction());
+    enqueue(&mut lock).await;
+    v.backend.release();
+    let (compacted, ()) = in_time(async { tokio::join!(compaction, lock) }).await;
+    assert_eq!(compacted.unwrap(), None);
+    match b.recv().await {
+        Some(VaultMessage::Response(r)) => {
+            assert_eq!(r.body, ResponseBody::Committed { seq: before + 1 });
+        }
+        other => panic!("expected the commit's answer, got {other:?}"),
+    }
+    assert_eq!(b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    assert_eq!(ended(h).await, EndReason::Locked);
+    let mut want = distinct(3);
+    want.push((b"last".to_vec(), b"kept".to_vec()));
+    want.sort();
+    v.expect_stored(before + 1, &want).await;
+}
+
+/// A caller that gives up on the lock must not leave compaction switched off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_lock_at_once_does_not_stop_later_compactions() {
+    let v = HeldVault::new(never()).await;
+    let (mut b, h) = open(&v.s, &v.relay, "A").await;
+    commit_keys(&mut b, distinct(3)).await;
+    close(&mut b, h).await;
+    v.backend.hold(Hold::Manifest);
+    let s = v.s.clone();
+    let first = tokio::spawn(async move { s.compact_now().await });
+    v.backend.wait_held(1).await;
+    let mut lock = Box::pin(v.s.lock_abandoning_compaction());
+    enqueue(&mut lock).await;
+    drop(lock);
+    v.backend.release();
+    let seq = in_time(first).await.unwrap().unwrap().expect("compacted");
+    assert_eq!(in_time(v.s.compact_now()).await.unwrap(), Some(seq + 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_lock_still_waits_for_compaction() {
+    let (v, h, before) = HeldVault::compacting(Hold::Segments).await;
+    let s = v.s.clone();
+    let lock = tokio::spawn(async move { s.lock().await });
+    expect_waiting(&lock).await;
+    v.backend.release();
+    in_time(lock).await.unwrap();
+    assert_eq!(v.mark().seq, before + 1, "reported when lock() returns");
+    assert!(v.s.is_locked());
+    assert_eq!(ended(h).await, EndReason::Closed);
+    v.expect_stored(before + 1, &distinct(8)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_hear_locked_after_lock_abandoning_compaction() {
+    // One that paired while the compaction ran.
+    let (v, h, _) = HeldVault::compacting(Hold::Segments).await;
+    let (mut b, waiting) = pair(&v.s, &v.relay).await;
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert_eq!(b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    b.expect_closed().await;
+    assert_eq!(ended(waiting).await, EndReason::Locked);
+    assert_eq!(ended(h).await, EndReason::Closed);
+
+    // The active one.
+    v.backend.release();
+    v.s.unlock(v.reopen().await).await;
+    let (mut b, active) = open(&v.s, &v.relay, "B").await;
+    in_time(v.s.lock_abandoning_compaction()).await;
+    assert_eq!(b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    b.expect_closed().await;
+    assert_eq!(ended(active).await, EndReason::Locked);
+    assert_eq!(v.s.active_session(), None);
+}
+
+/// A locked vault whose approved session is reading the container (held).
+struct Opening {
+    _relay: Relay,
+    backend: Arc<Held>,
+    rec: Arc<Recorder>,
+    s: VaultServer,
+    b: Browser,
+    h: SessionHandle,
+    /// The `OpenSession` request.
+    id: u64,
+}
+
+async fn approval_opening() -> Opening {
+    let relay = relay().await;
+    let backend = Held::new();
+    let shared: SharedBackend = backend.clone();
+    let (c, rk) = Container::create(shared.clone(), APP, ORIGIN)
+        .await
+        .unwrap();
+    drop(c);
+    let (_, crk) = Container::open_with_recovery(shared.clone(), &rk, None)
+        .await
+        .unwrap();
+    let approver = Unlocker::new(crk_material(crk), false);
+    let rec = Arc::new(Recorder::default());
+    let s = VaultServer::new_locked(shared, approver, observed(&rec, never()))
+        .await
+        .unwrap();
+    let (mut b, h) = pair(&s, &relay).await;
+    backend.hold(Hold::Gets);
+    let id = open_request(&mut b, "A").await;
+    backend.wait_held(1).await;
+    Opening {
+        _relay: relay,
+        backend,
+        rec,
+        s,
+        b,
+        h,
+        id,
+    }
+}
+
+/// Opening reads the whole vault: the lock at once does not wait for it, and
+/// the approval ends as locked.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_abandoning_compaction_stops_an_approval_opening_the_vault() {
+    let mut o = approval_opening().await;
+    in_time(o.s.lock_abandoning_compaction()).await;
+    assert!(o.s.is_locked());
+    assert_eq!(o.s.active_session(), None);
+    assert_eq!(o.b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    o.b.expect_closed().await;
+    assert_eq!(ended(o.h).await, EndReason::Locked);
+    o.backend.release();
+    assert!(o.s.is_locked());
+    assert_eq!(o.s.high_water().await, None, "nothing was installed");
+    assert!(o.rec.approved.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_lock_still_waits_for_an_approval_opening_the_vault() {
+    let mut o = approval_opening().await;
+    let lock = tokio::spawn({
+        let s = o.s.clone();
+        async move { s.lock().await }
+    });
+    expect_waiting(&lock).await;
+    o.backend.release();
+    in_time(lock).await.unwrap();
+    assert!(o.s.is_locked());
+    assert_eq!(
+        expect_response(&mut o.b, o.id).await,
+        ResponseBody::Approved
+    );
+    assert_eq!(o.b.recv().await, Some(VaultMessage::Notice(Notice::Locked)));
+    assert_eq!(*o.rec.approved.lock().unwrap(), vec![o.h.id()]);
+    assert_eq!(ended(o.h).await, EndReason::Locked);
 }

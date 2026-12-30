@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! One session after the Noise handshake: AwaitApproval -> Active -> Closed.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -380,10 +381,17 @@ async fn drive(
             return EndReason::Locked;
         }
         if guard.is_none() {
-            // Locked: open the container with the approval's material, now.
-            let c = match inner.open_with(material).await {
-                Ok(c) => c,
-                Err(e) => {
+            // Locked: open the container with the approval's material, now. That
+            // reads the whole vault, so a lock at once stops it: the material and
+            // what was read are dropped (zeroized) before the lock goes on.
+            let c = match inner.unless_closing(inner.open_with(material)).await {
+                None => {
+                    drop(guard);
+                    let _ = send_notice(ch, Notice::Locked).await;
+                    return EndReason::Locked;
+                }
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
                     drop(guard);
                     tracing::warn!(session = id, error = %e, "vault unlock at approval failed");
                     let _ = respond(ch, open_id, ResponseBody::Denied).await;
@@ -437,6 +445,8 @@ async fn drive(
     // Active.
     let deadline = Instant::now() + cfg.session_timeout;
     let mut idle_at = cfg.idle_timeout.map(|d| Instant::now() + d);
+    // A commit may have found segments to delete.
+    let mut clean = false;
     loop {
         let idle = async {
             match idle_at {
@@ -449,7 +459,7 @@ async fn drive(
             c = ctl.recv() => Ev::Ctl(c),
             _ = sleep_until(deadline) => Ev::Timeout,
             _ = idle => Ev::Idle,
-            m = ch.recv() => Ev::Msg(m),
+            m = recv_cleaning(ch, inner, &mut clean) => Ev::Msg(m),
         };
         let req = match ev {
             Ev::Ctl(c) => return terminated(ch, c, ack).await,
@@ -478,11 +488,43 @@ async fn drive(
         idle_at = cfg.idle_timeout.map(|d| Instant::now() + d);
         let close = matches!(req.body, RequestBody::Close);
         let body = handle(inner, id, req.body).await;
+        clean |= matches!(body, ResponseBody::Committed { .. });
         if let Err(e) = respond(ch, req.id, body).await {
             return e.into();
         }
         if close {
             return EndReason::Closed;
+        }
+    }
+}
+
+/// The next message; until it comes, delete segments that no manifest lists if
+/// `clean` says so (set to `false` when none is left). The message interrupts
+/// that, so a slow clean-up holds up no request.
+async fn recv_cleaning(
+    ch: &mut Channel,
+    inner: &Inner,
+    clean: &mut bool,
+) -> Result<Zeroizing<Vec<u8>>, ChannelError> {
+    let mut recv = pin!(ch.recv());
+    if *clean {
+        tokio::select! {
+            biased;
+            m = &mut recv => return m,
+            () = remove_orphans(inner) => *clean = false,
+        }
+    }
+    recv.await
+}
+
+/// Takes the container for one delete at a time, so that whoever waits for it
+/// (such as `lock`) gets it after that one, or at once while closing.
+async fn remove_orphans(inner: &Inner) {
+    loop {
+        let mut guard = inner.container.lock().await;
+        let Some(c) = guard.as_mut() else { return };
+        if inner.unless_closing(c.remove_orphan()).await != Some(true) {
+            return;
         }
     }
 }

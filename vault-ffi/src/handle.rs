@@ -16,6 +16,7 @@ use vault_server::{
 };
 use zeroize::Zeroizing;
 
+use crate::cancel::CancelToken;
 use crate::error::FfiError;
 use crate::replica::{backend_for, result_of};
 use crate::runtime::OwnedRuntime;
@@ -270,6 +271,11 @@ pub struct VaultHandle {
     pub(crate) extra_ca_pem: Option<String>,
     /// One replication at a time.
     replicating: tokio::sync::Mutex<()>,
+    /// Read-held by each [`Self::compact_with_crk`] as long as it has the CRK or
+    /// a container; [`Self::lock_at_once`] takes the write side to wait for that.
+    /// Order: this before the server's container lock; `lock_at_once` holds only
+    /// one of them at a time.
+    compacting: tokio::sync::RwLock<()>,
 }
 
 impl VaultHandle {
@@ -287,9 +293,19 @@ impl VaultHandle {
             shared,
             extra_ca_pem,
             replicating: tokio::sync::Mutex::new(()),
+            compacting: tokio::sync::RwLock::new(()),
         });
         let _ = this.shared.handle.set(Arc::downgrade(&this));
         this
+    }
+
+    /// Why the server did not compact.
+    fn not_compacted(&self) -> FfiError {
+        FfiError::busy(if self.server.active_session().is_some() {
+            "a session is active"
+        } else {
+            "a session was active or the vault was being locked"
+        })
     }
 
     /// Approval CRK copies `(alive now, ever made)` (test hook).
@@ -371,14 +387,33 @@ impl VaultHandle {
     /// CRK (unwrapped by Kotlin after a BiometricPrompt on K_auth), compact,
     /// and lock again, so the vault is unlocked only for the compaction and
     /// the CRK is dropped (zeroized) before this returns. Refused (`Busy`)
-    /// while a session is active; `WrongKey` for another vault's CRK;
+    /// while a session is active, and abandoned (`Busy`) by
+    /// [`Self::lock_at_once`]; `WrongKey` for another vault's CRK;
     /// `Rollback` if the container is older than the saved mark. Returns the
     /// new manifest seq. Kotlin wipes its `ByteArray` right after the call.
-    pub async fn compact_with_crk(self: Arc<Self>, crk: Vec<u8>) -> Result<u64, FfiError> {
+    ///
+    /// `cancel` stops it (`Cancelled`): the CRK is dropped and the vault stays
+    /// locked. It is as before or already compacted: the write of the new
+    /// manifest may even complete just after this returned. A session that
+    /// opened the vault in between gets `Conflict` on its commits; lock and
+    /// open the vault again then ([`CancelToken`]).
+    #[uniffi::method(default(cancel = None))]
+    pub async fn compact_with_crk(
+        self: Arc<Self>,
+        crk: Vec<u8>,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<u64, FfiError> {
         let crk = Zeroizing::new(crk);
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
+                // Never waited for with the CRK in hand: it is only refused while
+                // `lock_at_once` waits for the calls before this one.
+                let Ok(compacting) = this.compacting.try_read() else {
+                    return Err(this.not_compacted());
+                };
+                // Declared after the guard, so dropped before it on every path.
+                let crk = crk;
                 let key =
                     Crk::from_slice(&crk).map_err(|_| FfiError::invalid("the CRK has 32 bytes"))?;
                 drop(crk);
@@ -386,18 +421,25 @@ impl VaultHandle {
                     return Err(FfiError::busy("a session is active"));
                 }
                 let floor = this.shared.state.get().high_water;
-                let container = Container::open_with_crk(this.primary.clone(), key, floor).await?;
+                // Not started, or dropped, when the vault is being locked at once.
+                let open = Container::open_with_crk(this.primary.clone(), key, floor);
+                let Some(container) = this.server.unless_closing(open).await else {
+                    return Err(this.not_compacted());
+                };
+                let container = container?;
                 // The session check and the compaction are one step in
                 // vault-server (an approval can't slip in between); the
                 // vault stays locked whatever happens.
                 let result = this.server.compact_with(container).await;
+                // Key and container are gone; `lock_at_once` need not wait for the save.
+                drop(compacting);
                 // The new mark is saved (or kept for a retry) before this returns.
                 if flush(&this.shared.state).await.is_err() {
                     tracing::warn!("vault-ffi: saving the vault state failed; kept for a retry");
                 }
                 match result? {
                     Some(seq) => Ok(seq),
-                    None => Err(FfiError::busy("a session is active")),
+                    None => Err(this.not_compacted()),
                 }
             })
             .await
@@ -405,7 +447,7 @@ impl VaultHandle {
 
     /// Compact the container now. Needs an unlocked vault without an active
     /// session (the app uses [`Self::compact_with_crk`]). Returns the new
-    /// manifest seq.
+    /// manifest seq, or fails with `Locked` when [`Self::lock_at_once`] stopped it.
     pub async fn compact(self: Arc<Self>) -> Result<u64, FfiError> {
         let this = self.clone();
         self.rt
@@ -416,7 +458,7 @@ impl VaultHandle {
                 match this.server.compact_now().await? {
                     Some(seq) => Ok(seq),
                     None if this.server.is_locked() => Err(FfiError::locked()),
-                    None => Err(FfiError::busy("a session is active")),
+                    None => Err(this.not_compacted()),
                 }
             })
             .await
@@ -433,6 +475,32 @@ impl VaultHandle {
             .rt
             .run(async move {
                 this.server.lock().await;
+                let _ = flush(&this.shared.state).await;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// [`Self::lock`] for an app that is about to be suspended (iOS): a
+    /// compaction in progress is abandoned instead of waited for, also one of
+    /// [`Self::compact_with_crk`] that is still opening the vault: its CRK and
+    /// container are gone when this returns, and it fails with `Busy`. An approval
+    /// that is opening the vault is stopped too; its session ends as `Locked`.
+    ///
+    /// Still waited for: a request (a commit must not be cut off), the manifest
+    /// write of a compaction, the segment being encrypted or decrypted (at most
+    /// 32 MiB), and saving the state as by `lock`. No committed data is lost.
+    pub async fn lock_at_once(self: Arc<Self>) {
+        let this = self.clone();
+        let _ = self
+            .rt
+            .run(async move {
+                let closing = this.server.start_closing();
+                this.server.lock().await;
+                // Calls that still hold the CRK give up on `closing`, wherever they
+                // are; one that starts now is refused.
+                drop(this.compacting.write().await);
+                drop(closing);
                 let _ = flush(&this.shared.state).await;
                 Ok(())
             })
@@ -460,15 +528,21 @@ impl VaultHandle {
     ///
     /// Fails with `MailboxTaken` after warning `approver` if the relay mailbox
     /// was already taken; nothing is approved then.
+    ///
+    /// `cancel` stops the dialing, the handshake or that warning
+    /// (`Cancelled`). Once this has returned a session it does nothing: end
+    /// the session with [`Self::lock`].
+    #[uniffi::method(default(cancel = None))]
     pub async fn serve_offer(
         self: Arc<Self>,
         qr: String,
         approver: Arc<dyn ApproverCallback>,
         listener: Arc<dyn SessionListener>,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<SessionInfo, FfiError> {
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let offer = PairOffer::from_qr(qr.trim())?;
                 *locked(&this.shared.approver) = Some(approver);
                 let h = this.server.serve_offer(offer).await?;
@@ -527,15 +601,22 @@ impl VaultHandle {
     /// `WrongKey` if `manifest_key` does not open this vault's manifest;
     /// `RollbackDetected` (nothing pushed) if the local container is older
     /// than, or forks from, the saved high-water mark.
+    ///
+    /// `cancel` stops it (`Cancelled`); another replication can start at once.
+    /// What was uploaded stays, and a request already sent (or one file write
+    /// of a local replica) may still complete; the next replication does the
+    /// rest.
+    #[uniffi::method(default(cancel = None))]
     pub async fn replicate(
         self: Arc<Self>,
         manifest_key: Vec<u8>,
         targets: Vec<NamedReplica>,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Vec<ReplicaResult>, FfiError> {
         let mk = Zeroizing::new(manifest_key);
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let mut key = Zeroizing::new([0u8; 32]);
                 if mk.len() != 32 {
                     return Err(FfiError::invalid("the manifest key has 32 bytes"));

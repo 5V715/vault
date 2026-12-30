@@ -13,6 +13,7 @@ use vault_proto::PairOffer;
 use vault_server::{Observer, ServerConfig, SharedBackend, VaultServer};
 use zeroize::Zeroizing;
 
+use crate::cancel::CancelToken;
 use crate::error::FfiError;
 use crate::handle::{Bridge, Shared, VaultHandle, Watch};
 use crate::replica::backend_for;
@@ -96,10 +97,26 @@ struct RemoveOnDrop {
     armed: bool,
 }
 
+/// Removes `path` and all in it. A cancelled call can leave one file write
+/// running (blocking work is not aborted), and a file it adds meanwhile makes
+/// the removal fail: try again until that write is done. Once the directory is
+/// gone, a late write fails: `LocalBackend` creates directories only when it is
+/// opened (so create and restore open it with `open_blocking`, which an abort
+/// can't leave running).
+fn remove_dir(path: &Path) {
+    for _ in 0..100 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.exists() => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_dir_all(&self.path);
+            remove_dir(&self.path);
             if self.keep_empty {
                 let _ = std::fs::create_dir(&self.path);
             }
@@ -238,7 +255,7 @@ impl VaultFactory {
                     keep_empty: existed,
                     armed: true,
                 };
-                let backend: SharedBackend = Arc::new(LocalBackend::open(&path).await?);
+                let backend: SharedBackend = Arc::new(LocalBackend::open_blocking(&path)?);
                 let (c, rk) = Container::create(backend.clone(), &app_id, &origin).await?;
                 let crk = c.crk().to_bytes();
                 let mk = c.crk().subkeys().manifest;
@@ -291,6 +308,9 @@ impl VaultFactory {
     /// No key is exported here: get the CRK for K_auth with
     /// [`VaultFactory::rewrap_with_recovery_key`] and the manifest key for
     /// K_bg with [`VaultHandle::export_manifest_key`].
+    ///
+    /// `cancel` stops it (`Cancelled`); nothing is left then either.
+    #[uniffi::method(default(cancel = None))]
     pub async fn restore(
         &self,
         dir: String,
@@ -298,11 +318,12 @@ impl VaultFactory {
         source_id: String,
         recovery_key: String,
         store: Arc<dyn HighWaterStore>,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<RestoredVault, FfiError> {
         let rk_text = Zeroizing::new(recovery_key);
         let this = self.clone_ref();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let rk = parse_recovery_key(rk_text)?;
                 if source_id.is_empty() {
                     return Err(FfiError::invalid("empty replica id"));
@@ -318,7 +339,8 @@ impl VaultFactory {
                     armed: true,
                 };
                 let report = {
-                    let target = LocalBackend::open(&staging).await?;
+                    // Not the async `open`: see `remove_dir`.
+                    let target = LocalBackend::open_blocking(&staging)?;
                     restore(
                         &[(ReplicaId(source_id), src)],
                         &rk,
@@ -334,7 +356,7 @@ impl VaultFactory {
                 std::fs::rename(&staging, &path).map_err(FfiError::io)?;
                 cleanup.path = path.clone();
                 cleanup.keep_empty = existed;
-                let backend: SharedBackend = Arc::new(LocalBackend::open(&path).await?);
+                let backend: SharedBackend = Arc::new(LocalBackend::open_blocking(&path)?);
                 let (c, _crk) = Container::open_with_recovery(backend.clone(), &rk, None).await?;
                 let seq = c.seq();
                 let state = StateCell::with(

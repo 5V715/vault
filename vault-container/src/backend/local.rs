@@ -72,9 +72,11 @@ fn read_object(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Fails if the directory of `path` is missing ([`LocalBackend::open_blocking`]
+/// creates all of them): a write still running after its caller was cancelled
+/// must not bring back a directory that was removed meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().expect("object path has a parent");
-    fs::create_dir_all(dir)?;
     let mut rnd = [0u8; 8];
     rand::rng().fill_bytes(&mut rnd);
     let tmp = dir.join(format!(
@@ -309,5 +311,31 @@ mod tests {
         t.join().unwrap();
         // Released on drop: it can be taken again.
         drop(a.lock().unwrap());
+    }
+
+    /// A write that is still running when its caller removes the directory (a
+    /// cancelled restore) must not bring the directory back.
+    #[test]
+    fn atomic_write_never_creates_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("v");
+        let b = LocalBackend::open_blocking(&root).unwrap();
+        let names = [
+            "header".to_string(),
+            format!("seg/{}", "0".repeat(32)),
+            "probe/00".to_string(),
+        ];
+        // All directories are there from the start.
+        for name in &names {
+            atomic_write(&b.path(name), b"x").unwrap();
+        }
+        // The write already holds the lock when the directory goes.
+        let _held = b.lock().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        for name in &names {
+            let e = atomic_write(&b.path(name), b"x").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{name}");
+            assert!(!root.exists(), "{name}");
+        }
     }
 }

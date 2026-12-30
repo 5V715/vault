@@ -465,6 +465,16 @@ impl Opened {
         self.secrets.high_water = Some(self.c.high_water());
         Ok(save_secrets(&self.dir, &self.secrets, &self.pass)?)
     }
+
+    /// Commits, saves the new high-water mark, and only then deletes segments that
+    /// no manifest lists.
+    async fn commit(&mut self) -> R<()> {
+        let seq = self.c.commit().await?;
+        self.save()?;
+        println!("committed seq {seq}");
+        self.c.remove_orphans(std::future::pending()).await;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -854,9 +864,7 @@ async fn cmd_data(dir: &Path, cmd: Cmd) -> R<u8> {
                 Zeroizing::new(value.into_bytes())
             };
             o.c.put(key.as_bytes(), &v)?;
-            let seq = o.c.commit().await?;
-            o.save()?;
-            println!("committed seq {seq}");
+            o.commit().await?;
         }
         Cmd::Get { key, base64 } => match o.c.get(key.as_bytes()) {
             Some(v) => {
@@ -871,11 +879,7 @@ async fn cmd_data(dir: &Path, cmd: Cmd) -> R<u8> {
                 println!("{}\t{}", encode(&k, false)?, encode(&v, base64)?);
             }
         }
-        Cmd::Commit => {
-            let seq = o.c.commit().await?;
-            o.save()?;
-            println!("committed seq {seq}");
-        }
+        Cmd::Commit => o.commit().await?,
         Cmd::Info => {
             let (app_id, origin) = o.c.binding();
             println!("app: {app_id}");

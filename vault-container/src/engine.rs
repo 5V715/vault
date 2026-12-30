@@ -7,8 +7,19 @@
 //! pending batch; [`Container::commit`] writes the batch as new immutable segments
 //! (`put_if_absent`) and only then switches the manifest with compare-and-swap
 //! (`put_if_match`). A crash at any point therefore leaves either the old or the
-//! new state, never a mix; segments written before a failed switch are orphans that
-//! [`Container::gc_orphans`] removes.
+//! new state, never a mix; segments written before a failed switch are orphans.
+//!
+//! Orphans: `seg/` is listed *before* a manifest write of this instance, and only
+//! once that write returned `Written` may the segments listed then and not in the
+//! new manifest be deleted, at any later time. Whoever wrote one of them did so on
+//! an older manifest, so its own manifest write must fail, and a retry uses new
+//! random ids: no manifest will ever list it. A list taken after the write could
+//! hold a segment that another writer stored for the manifest after ours; deleting
+//! that one makes the vault unreadable. This holds for the vault's own container
+//! only, not for a replica: a replicator writes known ids again.
+//! [`Container::commit`] and [`Container::compact_unless`] find orphans,
+//! [`Container::remove_orphans`] deletes them, so that the caller can persist the
+//! new high-water mark in between.
 //!
 //! Anti-rollback: the caller persists [`Container::high_water`] and passes it back
 //! when opening; a manifest with a lower `seq`, or the same `seq` with a different
@@ -26,8 +37,10 @@
 //! The engine is single-writer per instance (`&mut self`); writers on other devices
 //! are detected by the manifest compare-and-swap and get [`Error::Conflict`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::pin::pin;
 
+use futures::future::{Either, select};
 use hmac::{Hmac, Mac};
 use rand::{CryptoRng, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -273,6 +286,12 @@ pub struct Container<B> {
     segment_target: usize,
     /// Record bytes in the listed segments (see [`Stats`]).
     stored_bytes: u64,
+    /// Names of segments that no manifest will ever list again (see the module
+    /// docs); only [`Container::publish`] adds to it.
+    orphans: BTreeSet<String>,
+    /// A commit of this instance has looked for orphans, and no manifest write
+    /// has conflicted since.
+    commit_listed: bool,
 }
 
 impl<B> Drop for Container<B> {
@@ -365,6 +384,8 @@ impl<B: ContainerBackend> Container<B> {
             pending: BTreeMap::new(),
             segment_target: SEGMENT_TARGET,
             stored_bytes: 0,
+            orphans: BTreeSet::new(),
+            commit_listed: false,
         };
         Ok((c, rk))
     }
@@ -415,6 +436,8 @@ impl<B: ContainerBackend> Container<B> {
             pending: BTreeMap::new(),
             segment_target: SEGMENT_TARGET,
             stored_bytes: l.stored_bytes,
+            orphans: BTreeSet::new(),
+            commit_listed: false,
         })
     }
 
@@ -495,11 +518,16 @@ impl<B: ContainerBackend> Container<B> {
     /// Makes the pending batch durable and returns the new manifest `seq` (or the
     /// current one if there was nothing to write).
     ///
-    /// On [`Error::Conflict`] another writer moved the manifest: nothing was
-    /// committed, the batch is kept, and the caller may [`Container::reload`] and
-    /// commit again, or discard it. On other errors the outcome may be unknown
+    /// On [`Error::Conflict`] the stored manifest is not the one this instance knows:
+    /// the batch is kept, and the caller may [`Container::reload`] and commit again,
+    /// or discard it. Nothing was committed, unless something between this backend
+    /// and its storage repeated a write that had landed. On other errors the outcome may be unknown
     /// (e.g. the manifest write timed out after succeeding); the batch is kept and
     /// a later commit either succeeds or conflicts.
+    ///
+    /// The first successful commit of an opened container, and the first after a
+    /// conflict, also finds orphans (not every commit: listing takes time). Call [`Container::remove_orphans`] once
+    /// the new high-water mark is persisted.
     pub async fn commit(&mut self) -> Result<u64> {
         if self.pending_records().next().is_none() {
             self.discard_pending();
@@ -513,7 +541,13 @@ impl<B: ContainerBackend> Container<B> {
         let new_ids = self.write_segments(self.pending_records()).await?;
         let mut segments = self.segments.clone();
         segments.extend_from_slice(&new_ids);
-        self.publish(next, segments, &new_ids).await?;
+        let listed = if self.commit_listed {
+            Vec::new()
+        } else {
+            self.list_segments().await
+        };
+        self.publish(next, segments, listed).await?;
+        self.commit_listed = true;
         self.apply_pending();
         self.stored_bytes = self.stored_bytes.saturating_add(added);
         Ok(next)
@@ -535,48 +569,83 @@ impl<B: ContainerBackend> Container<B> {
     }
 
     /// Rewrites the whole live state (including pending changes) into fresh segments,
-    /// commits a manifest listing only them, then deletes the old segments
-    /// (best effort; leftovers are removed by [`Container::gc_orphans`]).
+    /// commits a manifest listing only them, then deletes the old segments and any
+    /// orphans (best effort; the next compaction finds what is left).
     pub async fn compact(&mut self) -> Result<u64> {
+        let done = self.compact_unless(std::future::pending()).await?;
+        self.remove_orphans(std::future::pending()).await;
+        Ok(done.expect("nothing stops it"))
+    }
+
+    /// [`Container::compact`] without the deletes, given up when `stop` completes:
+    /// `None` then, and this container and the stored one are as before. After
+    /// `Some`, call [`Container::remove_orphans`] once the new high-water mark is
+    /// persisted.
+    ///
+    /// The manifest write is never cut off. A backend may finish a write whose
+    /// caller is gone; a manifest that lands late would leave a container opened
+    /// in the meantime unable to commit. Once that write has started, `stop` does
+    /// nothing, and the new `seq` is returned.
+    ///
+    /// Segments already written when it gives up (one of them maybe still in
+    /// flight) stay behind as orphans.
+    pub async fn compact_unless(
+        &mut self,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Option<u64>> {
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
         // Records are produced from the live view one segment at a time.
         let stored: u64 = self.live_records().map(|r| record_bytes(&r) as u64).sum();
-        let new_ids = self.write_segments(self.live_records()).await?;
-        let old = std::mem::take(&mut self.segments);
-        if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
-            self.segments = old;
-            return Err(e);
-        }
+        let (new_ids, mut listed) = {
+            let write = pin!(async {
+                let ids = self.write_segments(self.live_records()).await?;
+                Ok::<_, Error>((ids, self.list_segments().await))
+            });
+            // `select` polls `stop` first.
+            match select(pin!(stop), write).await {
+                Either::Left(((), _)) => return Ok(None),
+                Either::Right((done, _)) => done?,
+            }
+        };
+        // The segments of the manifest being replaced, even if the list failed.
+        listed.extend(self.segments.iter().map(seg_name));
+        self.publish(next, new_ids, listed).await?;
         self.apply_pending();
         self.stored_bytes = stored;
-        for id in old.iter().filter(|id| !new_ids.contains(id)) {
-            let _ = self.backend.delete(&seg_name(id)).await;
-        }
-        Ok(next)
+        Ok(Some(next))
     }
 
-    /// Deletes `seg/` objects not referenced by the current manifest; returns how
-    /// many were deleted.
-    ///
-    /// Refuses with [`Error::Conflict`] if the stored manifest is not the one this
-    /// instance last committed or loaded, since another writer's segments would
-    /// look like orphans. Run it only while no other writer is active on the
-    /// backend: a segment written by another device whose manifest switch is still
-    /// in flight is indistinguishable from an orphan.
-    pub async fn gc_orphans(&mut self) -> Result<usize> {
-        match self.backend.get(MANIFEST).await? {
-            Some((_, etag)) if etag == self.etag => {}
-            _ => return Err(Error::Conflict),
-        }
-        let live: HashSet<String> = self.segments.iter().map(seg_name).collect();
-        let mut deleted = 0;
-        for name in self.backend.list(SEG_PREFIX).await? {
-            if !live.contains(&name) {
-                self.backend.delete(&name).await?;
-                deleted += 1;
+    /// The stored segments, for [`Container::publish`]. Empty if they can't be
+    /// listed: orphans then stay for the next time.
+    async fn list_segments(&self) -> Vec<String> {
+        self.backend.list(SEG_PREFIX).await.unwrap_or_default()
+    }
+
+    /// Deletes the orphans that this instance's commits and compactions found,
+    /// until `stop` completes. Best effort: one that can't be deleted is left for a
+    /// later clean-up to find. Stopped or dropped, it leaves the rest for the next
+    /// call.
+    pub async fn remove_orphans(&mut self, stop: impl Future<Output = ()> + Send) {
+        let mut stop = pin!(stop);
+        loop {
+            // `select` polls `stop` first.
+            match select(stop.as_mut(), pin!(self.remove_orphan())).await {
+                Either::Right((true, _)) => {}
+                Either::Right((false, _)) | Either::Left(_) => return,
             }
         }
-        Ok(deleted)
+    }
+
+    /// One step of [`Container::remove_orphans`], for a caller that lets other
+    /// work in between: `false` if there was nothing to delete.
+    pub async fn remove_orphan(&mut self) -> bool {
+        let Some(name) = self.orphans.first().cloned() else {
+            return false;
+        };
+        let _ = self.backend.delete(&name).await;
+        // Only now, so that dropping this future forgets nothing.
+        self.orphans.remove(&name);
+        true
     }
 
     /// Re-reads the stored manifest (refusing rollback against this instance's
@@ -779,14 +848,19 @@ impl<B: ContainerBackend> Container<B> {
         Err(Error::SegmentIdCollision)
     }
 
-    /// Seals and swaps in the manifest `seq`/`segments`. On a CAS conflict the
-    /// just-written `new_ids` are deleted (best effort); on other errors they are
-    /// kept, since the manifest write may have landed.
+    /// Seals and swaps in the manifest `seq`/`segments`. Otherwise the segments
+    /// just written for it are kept, since the manifest write may have landed: not
+    /// only after an error, but also after `Conflict` (a proxy may send a request
+    /// again whose answer was lost, and the second one is refused). The next
+    /// successful commit lists again and finds them if they are orphans.
+    ///
+    /// `listed` are segments that were stored before this call. Only once the
+    /// manifest is written do those it does not list become [`Self::orphans`].
     async fn publish(
         &mut self,
         seq: u64,
         segments: Vec<[u8; 16]>,
-        new_ids: &[[u8; 16]],
+        listed: Vec<String>,
     ) -> Result<()> {
         let mut m = Manifest {
             seq,
@@ -808,12 +882,15 @@ impl<B: ContainerBackend> Container<B> {
                 self.hash = manifest::hash(&sealed);
                 self.seq = seq;
                 self.segments = m.segments;
+                if !listed.is_empty() {
+                    let live: HashSet<String> = self.segments.iter().map(seg_name).collect();
+                    let orphans = listed.into_iter().filter(|name| !live.contains(name));
+                    self.orphans.extend(orphans);
+                }
                 Ok(())
             }
             PutOutcome::Conflict => {
-                for id in new_ids {
-                    let _ = self.backend.delete(&seg_name(id)).await;
-                }
+                self.commit_listed = false;
                 Err(Error::Conflict)
             }
         }

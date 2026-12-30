@@ -2,6 +2,7 @@
 
 //! Engine-level tests: commits, crash consistency, anti-rollback, compaction, GC.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -19,6 +20,9 @@ struct Faulty<B> {
     inner: B,
     /// When set, every manifest `put_if_match` fails with an I/O error (nothing written).
     fail_manifest: Arc<AtomicBool>,
+    /// When set, every manifest `put_if_match` waits forever (nothing written):
+    /// its caller can only be dropped.
+    hang_manifest: Arc<AtomicBool>,
     /// Number of upcoming segment `put_if_absent` calls to answer with `Conflict`.
     seg_conflicts: Arc<AtomicUsize>,
     /// Counts segment `put_if_absent` calls that reached the inner backend.
@@ -30,6 +34,7 @@ impl<B> Faulty<B> {
         Self {
             inner,
             fail_manifest: Arc::default(),
+            hang_manifest: Arc::default(),
             seg_conflicts: Arc::default(),
             seg_puts: Arc::default(),
         }
@@ -71,6 +76,9 @@ impl<B: ContainerBackend> ContainerBackend for Faulty<B> {
     async fn put_if_match(&self, name: &str, data: &[u8], etag: &Etag) -> Result<PutOutcome> {
         if name == "manifest" && self.fail_manifest.load(Ordering::SeqCst) {
             return Err(Error::Io("injected crash before manifest write".into()));
+        }
+        if name == "manifest" && self.hang_manifest.load(Ordering::SeqCst) {
+            pending::<()>().await;
         }
         self.inner.put_if_match(name, data, etag).await
     }
@@ -297,6 +305,97 @@ async fn stats_track_live_and_dead_bytes() {
     assert_eq!(gone.dead_ratio(), 1.0);
 }
 
+/// Polls `f` once and drops it, as when its caller is cancelled.
+async fn start_and_drop<F: Future>(f: F) {
+    let mut f = Box::pin(f);
+    let done = std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_ready()));
+    assert!(!done.await, "expected to wait for the manifest write");
+}
+
+/// A compaction or commit dropped during its manifest write, which then fails,
+/// leaves the container complete: the next commit lists every segment.
+#[tokio::test]
+async fn dropped_during_the_manifest_write_keeps_every_segment() {
+    let f = Faulty::new(MemoryBackend::new());
+    let (mut c, rk) = Container::create(f.clone(), "test-app", "https://app.example")
+        .await
+        .unwrap();
+    for k in [b"a", b"b", b"c"] {
+        c.put(k, b"1").unwrap();
+        c.commit().await.unwrap();
+    }
+    let segments = c.segment_ids().to_vec();
+
+    f.hang_manifest.store(true, Ordering::SeqCst);
+    start_and_drop(c.compact()).await;
+    assert_eq!(c.segment_ids(), segments);
+    c.put(b"d", b"1").unwrap();
+    start_and_drop(c.commit()).await;
+    assert_eq!(c.segment_ids(), segments);
+    assert_eq!(c.pending_len(), 1, "the batch is kept");
+    f.hang_manifest.store(false, Ordering::SeqCst);
+
+    c.commit().await.unwrap();
+    let hw = c.high_water();
+    drop(c);
+    let (c, _) = Container::open_with_recovery(f, &rk, Some(hw))
+        .await
+        .unwrap();
+    assert_eq!(
+        c.scan_prefix(b""),
+        vec![kv("a", "1"), kv("b", "1"), kv("c", "1"), kv("d", "1")]
+    );
+}
+
+/// Completes at the `n`th poll.
+fn at_poll(mut n: usize) -> impl Future<Output = ()> + Send {
+    std::future::poll_fn(move |_| {
+        n -= 1;
+        if n == 0 {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+}
+
+/// Stopped before its manifest write, a compaction changes nothing and the
+/// container stays usable; stopped after it, the compaction counts. The deletes
+/// are left to `remove_orphans`, which can be stopped as well.
+#[tokio::test]
+async fn compaction_stops_only_around_the_manifest_write() {
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone(), "test-app", "https://app.example")
+        .await
+        .unwrap();
+    for k in [b"a", b"b", b"c"] {
+        c.put(k, b"1").unwrap();
+        c.commit().await.unwrap();
+    }
+    c.put(b"d", b"pending").unwrap();
+    let (mark, segments) = (c.high_water(), c.segment_ids().to_vec());
+
+    assert_eq!(c.compact_unless(at_poll(1)).await.unwrap(), None);
+    assert_eq!(c.high_water(), mark);
+    assert_eq!(c.segment_ids(), segments);
+    assert_eq!(c.pending_len(), 1, "the batch is kept");
+    assert_eq!(c.commit().await.unwrap(), mark.seq + 1);
+
+    // The memory backend never makes a write wait, so there is one poll only.
+    let seq = c.compact_unless(at_poll(2)).await.unwrap();
+    assert_eq!(seq, Some(mark.seq + 2));
+    assert_eq!(c.high_water().seq, mark.seq + 2);
+    assert_eq!(c.segment_ids().len(), 1);
+    c.remove_orphans(at_poll(1)).await;
+    assert_eq!(backend.list("seg/").await.unwrap().len(), 5, "none deleted");
+    let want = c.scan_prefix(b"");
+    assert_eq!(want.len(), 4);
+    let (c, _) = Container::open_with_recovery(backend, &rk, Some(c.high_water()))
+        .await
+        .unwrap();
+    assert_eq!(c.scan_prefix(b""), want);
+}
+
 #[tokio::test]
 async fn compaction_of_empty_container() {
     let backend = MemoryBackend::new();
@@ -331,12 +430,13 @@ async fn orphan_segments_garbage_collected() {
         .await
         .unwrap();
     assert_eq!(backend.list("seg/").await.unwrap().len(), 2);
-    assert_eq!(c.gc_orphans().await.unwrap(), 1);
+    c.put(b"next", b"3").unwrap();
+    c.commit().await.unwrap();
+    c.remove_orphans(pending()).await;
     assert_eq!(
         backend.list("seg/").await.unwrap(),
         live_seg_names(&c).await
     );
-    assert_eq!(c.gc_orphans().await.unwrap(), 0);
     let hw = c.high_water();
     drop(c);
     let (c, _) = Container::open_with_recovery(backend, &rk, Some(hw))
@@ -357,11 +457,12 @@ async fn gc_refuses_when_manifest_moved() {
     b.put(b"from-b", b"1").unwrap();
     b.commit().await.unwrap();
     // a's view is stale: b's segment looks like an orphan to a, but must survive
-    assert!(matches!(a.gc_orphans().await, Err(Error::Conflict)));
-    assert_eq!(
-        backend.list("seg/").await.unwrap(),
-        live_seg_names(&b).await
-    );
+    a.put(b"from-a", b"1").unwrap();
+    assert!(matches!(a.commit().await, Err(Error::Conflict)));
+    a.remove_orphans(pending()).await;
+    let left = backend.list("seg/").await.unwrap();
+    assert!(left.contains(&live_seg_names(&b).await[0]));
+    assert_eq!(left.len(), 2, "a's own stays too");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -394,11 +495,10 @@ async fn concurrent_manifest_commit_conflicts() {
         assert_eq!(ok.len(), 1, "round {round}: exactly one commit wins");
         let (winner, loser_r) = if ra.is_ok() { (&a, &rb) } else { (&b, &ra) };
         assert!(matches!(loser_r, Err(Error::Conflict)));
-        // the loser's segment was cleaned up: only the winner's segments remain
-        assert_eq!(
-            backend.list("seg/").await.unwrap(),
-            live_seg_names(winner).await
-        );
+        // The winner's segments are there; the loser's stays for a later clean-up.
+        let stored = backend.list("seg/").await.unwrap();
+        let live = live_seg_names(winner).await;
+        assert!(live.iter().all(|s| stored.contains(s)), "round {round}");
         let expect = winner.get(b"who");
         let hw = winner.high_water();
         drop((a, b));
@@ -497,11 +597,8 @@ async fn commit_conflict_keeps_pending() {
     assert_eq!(b.pending_len(), 2);
     assert_eq!(b.get(b"b").as_deref(), Some(&b"from-b"[..]));
     assert_eq!(b.seq(), 0);
-    // the failed attempt left no orphan behind
-    assert_eq!(
-        backend.list("seg/").await.unwrap(),
-        live_seg_names(&a).await
-    );
+    // the failed attempt's segment is not deleted: `Conflict` proves nothing
+    assert_eq!(backend.list("seg/").await.unwrap().len(), 2);
     // retrying without reloading still conflicts and keeps the batch
     assert!(matches!(b.commit().await, Err(Error::Conflict)));
     assert_eq!(b.pending_len(), 2);
@@ -510,6 +607,11 @@ async fn commit_conflict_keeps_pending() {
     assert_eq!(b.get(b"a").as_deref(), Some(&b"from-a"[..]));
     assert_eq!(b.get(b"b").as_deref(), Some(&b"from-b"[..]));
     assert_eq!(b.commit().await.unwrap(), 2);
+    b.remove_orphans(pending()).await;
+    assert_eq!(
+        backend.list("seg/").await.unwrap(),
+        live_seg_names(&b).await
+    );
 
     b.put(b"c", b"x").unwrap();
     b.discard_pending();
