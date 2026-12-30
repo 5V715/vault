@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 import Foundation
 
-/// Buffers for secrets that vault-ffi takes as `Data`, above all the CRK of an approval:
-/// the generated code holds the last reference to that one, so nobody could wipe it.
+/// Buffers for secrets that are kept as `Data`, above all the CRK: they are overwritten
+/// also when somebody else, such as a framework or a closure, had the last reference.
 ///
-/// Best effort. A changed or converted copy (`Data(d)`, `Array(d)`, `d.append(…)`) is an
-/// ordinary buffer, and so is the one in which the generated code passes it to Rust.
+/// Best effort. A changed or converted copy (`Array(d)`, `d.append(…)`) is an ordinary
+/// buffer, and so are those in which the generated code passes `Data` to Rust.
+/// `VaultHandle.provideCrk` makes none.
 public enum SecretData {
   /// A copy whose buffer is overwritten when the last reference goes.
+  ///
+  /// Not for secrets of up to 14 bytes, such as a short password: Foundation may store
+  /// those inside the `Data` itself, which nobody overwrites. `liveBuffers` does not
+  /// count them then.
   public static func copy(_ bytes: UnsafeRawBufferPointer) -> Data {
     guard let source = bytes.baseAddress, bytes.count > 0 else { return Data() }
     guard let buffer = malloc(bytes.count) else {
