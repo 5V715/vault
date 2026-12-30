@@ -151,7 +151,7 @@ final class ApprovalTests: XCTestCase {
     await vault.handle.lockAtOnce()
 
     // Also before the approver's Task heard of it: Rust takes no key any more.
-    let crk = Data(vault.crk)
+    let crk = vault.crkCopy()
     XCTAssertFalse(approver.slot.approve(crk: crk, with: vault.handle))
     XCTAssertTrue(isZero(crk))
     XCTAssertFalse(vault.handle.hasProvidedCrk())

@@ -252,7 +252,7 @@ impl Approver for Bridge {
         });
         let _abort = AbortOnDrop(task.abort_handle());
         let answer = task.await;
-        // Taken out in any case: whatever is not used below is wiped now.
+        // Taken out in any case; wiped when this function ends.
         let provided = key_call.finish();
         let crk = match answer {
             Ok(Some(Answer::Carried(crk))) => crk,
