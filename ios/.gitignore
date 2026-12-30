@@ -1,0 +1,6 @@
+# Built by ios/ci/build-ffi.sh and ios/ci/test.sh, never committed.
+/build/
+/VaultFFI/Sources/VaultFFI/Generated/
+.build/
+.swiftpm/
+xcuserdata/

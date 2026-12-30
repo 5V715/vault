@@ -76,6 +76,50 @@ jobs:
             generate --library target/aarch64-linux-android/release/libvault_ffi.so --language kotlin --no-format --out-dir "$out"
           test -s "$out/uniffi/vault_ffi/vault_ffi.kt"
 
+  # vault-ffi for the iPhone app (ios/): static libraries for the iPhone and the
+  # simulator in one XCFramework, the Swift bindings generated from them, and the
+  # Swift package's tests on a simulated iPhone. Xcode and the simulator are pinned
+  # in ios/toolchain.env. Nothing is signed.
+  ios-ffi:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: toolchain (exact version from rust-toolchain.toml)
+        run: scripts/setup-rust.sh aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Xcode is the pinned build
+        run: ios/ci/select-xcode.sh >> "$GITHUB_ENV"
+      - name: static libraries, XCFramework and Swift bindings
+        run: ios/ci/build-ffi.sh
+      - name: XCFramework contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ios/build
+          {
+            find VaultFFI.xcframework -type f -exec stat -f '%z %N' {} +
+            find VaultFFI.xcframework -type f -exec shasum -a 256 {} +
+          } | tee VaultFFI-files.txt
+          # Temporary: facts to record once.
+          vtool -show-build VaultFFI.xcframework/ios-arm64/libvault_ffi.a 2>&1 | head -n 20 || true
+          (cd ../VaultFFI && xcodebuild -list) || true
+          xcrun simctl list devices available
+      - name: Swift tests on the simulator
+        run: ios/ci/test.sh ios/VaultFFI VaultFFI
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-ffi-files
+          path: ios/build/VaultFFI-files.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: ios-ffi-xcresult
+          path: ios/build/*.xcresult
+          if-no-files-found: ignore
+
   # The Android app (android/): JVM tests, lint, the debug APK and the unsigned
   # release APK (uploaded), with vault-ffi built by cargo-ndk and its bindings by
   # uniffi-bindgen inside the Gradle build. Dependency verification is strict once
@@ -282,6 +326,8 @@ jobs:
           set -euxo pipefail
           shellcheck --version
           shellcheck scripts/*.sh scripts/lib/*.sh scripts/test/*.sh scripts/test/fake-gh/gh
+          # -x: they source ios/toolchain.env.
+          shellcheck -x ios/ci/*.sh
       - name: trust root files agree
         run: /bin/bash scripts/test/trust_root_test.sh
       - name: install.sh tests
@@ -721,6 +767,7 @@ jobs:
     needs:
       - rust
       - vault-ffi-android
+      - ios-ffi
       - android
       - android-release-apk
       - android-emulator
