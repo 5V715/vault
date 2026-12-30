@@ -15,6 +15,7 @@ let package = Package(
     .target(
       name: "VaultFFI",
       dependencies: ["vault_ffiFFI"],
+      // The library needs no linkerSettings: it uses no Apple framework.
       // UniFFI 0.32 generates Swift 5 code.
       swiftSettings: [.swiftLanguageMode(.v5)]
     ),

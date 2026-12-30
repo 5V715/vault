@@ -40,7 +40,10 @@ check_library() {
   commands="$(otool -l "$lib")"
   platforms="$(awk '$1 == "platform" { print $2 }' <<< "$commands" | sort -u)"
   [ "$platforms" = "$platform" ] || fail "$lib is for platforms '$platforms', expected $platform"
-  versions="$(awk '$1 == "minos" { print $2 }' <<< "$commands" | sort -t. -k1,1n -k2,2n | uniq -c)"
+  # Objects for iOS before 12 carry LC_VERSION_MIN_IPHONEOS instead, without a platform.
+  versions="$(awk '$1 == "cmd" { old = $2 == "LC_VERSION_MIN_IPHONEOS" }
+    $1 == "minos" || (old && $1 == "version") { print $2 }' <<< "$commands" \
+    | sort -t. -k1,1n -k2,2n | uniq -c)"
   echo "$lib: arm64, platform $platform, objects per minimum iOS version:"
   echo "$versions"
   newest="$(awk 'END { print $2 }' <<< "$versions")"
