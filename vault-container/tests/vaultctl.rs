@@ -9,6 +9,11 @@ mod mock_webdav;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use vault_container::backend::LocalBackend;
+use vault_container::engine::Container;
+use vault_container::replicate::{ReplicaId, ReplicaSet, ReplicaState};
 
 const PASS: &str = "correct horse battery staple";
 /// `init` with the binding every test container uses.
@@ -273,6 +278,77 @@ fn put_removes_segments_that_no_manifest_lists() {
     for (key, value) in [("a", "1"), ("b", "2")] {
         assert_eq!(run(&d, &[], &["get", key]).stdout.trim(), value);
     }
+}
+
+/// The new high-water mark is saved before anything is deleted: if it can't be,
+/// nothing is.
+#[test]
+fn put_deletes_nothing_before_the_mark_is_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("vault");
+    assert_eq!(run(&d, &[], INIT).code, 0);
+    let orphan = d.join("seg").join("01".repeat(16));
+    std::fs::write(&orphan, b"orphan").unwrap();
+    let manifest = || std::fs::read(d.join("manifest")).unwrap();
+    let before = manifest();
+    // In the way of the temporary file that a save goes through.
+    let blocker = d.join(".vaultctl.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let o = run(&d, &[], &["put", "a", "1"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert_ne!(manifest(), before, "committed");
+    assert!(orphan.exists(), "deleted before the mark was saved");
+
+    std::fs::remove_dir(&blocker).unwrap();
+    let o = run(&d, &[], &["put", "b", "2"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!orphan.exists());
+    assert_eq!(run(&d, &[], &["get", "a"]).stdout, "1\n");
+}
+
+/// Every file below `dir` with its content.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            let content = std::fs::read(&path).unwrap();
+            all.insert(path, content);
+        }
+    }
+    all
+}
+
+/// On a replica an unlisted segment may be listed by the replicator's next
+/// manifest, so nothing may commit and clean up there.
+#[tokio::test]
+async fn put_on_a_replica_directory_is_refused_and_deletes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = LocalBackend::open(tmp.path().join("vault")).await.unwrap();
+    let dir = tmp.path().join("replica");
+    let replica = LocalBackend::open(&dir).await.unwrap();
+    let (mut c, _rk) = Container::create(vault.clone(), "test-app", "https://app.example")
+        .await
+        .unwrap();
+    c.put(b"k", b"v").unwrap();
+    c.commit().await.unwrap();
+    let mut set = ReplicaSet::new(
+        Arc::new(vault),
+        vec![(ReplicaId("r".into()), Arc::new(replica))],
+        ReplicaState::default(),
+    );
+    let key = c.crk().subkeys().manifest;
+    set.replicate_once(&key, |_: &ReplicaState| Ok(())).await;
+    std::fs::write(dir.join("seg").join("01".repeat(16)), b"uploading").unwrap();
+    let before = files(&dir);
+    assert!(before.contains_key(&dir.join("manifest")), "replicated");
+
+    let o = run(&dir, &[], &["put", "a", "1"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("vaultctl init"), "{}", o.stderr);
+    assert_eq!(files(&dir), before);
 }
 
 #[test]

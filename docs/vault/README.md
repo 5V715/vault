@@ -222,6 +222,12 @@ Options and behaviour:
   mark moves forward, so anti-rollback is unaffected) and deletes the old segment
   files; replicas drop them on the next `replicate`. It never runs while a session
   is active. So the directory stays within roughly 64 segments plus the live data.
+  A compaction that was given up, or a commit that failed, can leave segment files
+  that no manifest lists. Every compaction, the first successful commit after
+  opening and the first one after a conflict remove them. They list `D/seg/` before
+  they write their manifest and delete only after that write succeeded, so a segment
+  that another writer is about to publish is never deleted. A failed delete is no
+  error: a later clean-up tries again.
 
 Security caveats (development only):
 

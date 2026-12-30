@@ -289,7 +289,8 @@ pub struct Container<B> {
     /// Names of segments that no manifest will ever list again (see the module
     /// docs); only [`Container::publish`] adds to it.
     orphans: BTreeSet<String>,
-    /// A commit of this instance has looked for orphans.
+    /// A commit of this instance has looked for orphans, and no manifest write
+    /// has conflicted since.
     commit_listed: bool,
 }
 
@@ -517,14 +518,15 @@ impl<B: ContainerBackend> Container<B> {
     /// Makes the pending batch durable and returns the new manifest `seq` (or the
     /// current one if there was nothing to write).
     ///
-    /// On [`Error::Conflict`] another writer moved the manifest: nothing was
-    /// committed, the batch is kept, and the caller may [`Container::reload`] and
-    /// commit again, or discard it. On other errors the outcome may be unknown
+    /// On [`Error::Conflict`] the stored manifest is not the one this instance knows:
+    /// the batch is kept, and the caller may [`Container::reload`] and commit again,
+    /// or discard it. Nothing was committed, unless something between this backend
+    /// and its storage repeated a write that had landed. On other errors the outcome may be unknown
     /// (e.g. the manifest write timed out after succeeding); the batch is kept and
     /// a later commit either succeeds or conflicts.
     ///
-    /// The first successful commit of an opened container also finds orphans (not
-    /// every commit: listing takes time). Call [`Container::remove_orphans`] once
+    /// The first successful commit of an opened container, and the first after a
+    /// conflict, also finds orphans (not every commit: listing takes time). Call [`Container::remove_orphans`] once
     /// the new high-water mark is persisted.
     pub async fn commit(&mut self) -> Result<u64> {
         if self.pending_records().next().is_none() {
@@ -544,7 +546,7 @@ impl<B: ContainerBackend> Container<B> {
         } else {
             self.list_segments().await
         };
-        self.publish(next, segments, &new_ids, listed).await?;
+        self.publish(next, segments, listed).await?;
         self.commit_listed = true;
         self.apply_pending();
         self.stored_bytes = self.stored_bytes.saturating_add(added);
@@ -607,8 +609,7 @@ impl<B: ContainerBackend> Container<B> {
         };
         // The segments of the manifest being replaced, even if the list failed.
         listed.extend(self.segments.iter().map(seg_name));
-        self.publish(next, new_ids.clone(), &new_ids, listed)
-            .await?;
+        self.publish(next, new_ids, listed).await?;
         self.apply_pending();
         self.stored_bytes = stored;
         Ok(Some(next))
@@ -847,9 +848,11 @@ impl<B: ContainerBackend> Container<B> {
         Err(Error::SegmentIdCollision)
     }
 
-    /// Seals and swaps in the manifest `seq`/`segments`. On a CAS conflict the
-    /// just-written `new_ids` are deleted (best effort); on other errors they are
-    /// kept, since the manifest write may have landed.
+    /// Seals and swaps in the manifest `seq`/`segments`. Otherwise the segments
+    /// just written for it are kept, since the manifest write may have landed: not
+    /// only after an error, but also after `Conflict` (a proxy may send a request
+    /// again whose answer was lost, and the second one is refused). The next
+    /// successful commit lists again and finds them if they are orphans.
     ///
     /// `listed` are segments that were stored before this call. Only once the
     /// manifest is written do those it does not list become [`Self::orphans`].
@@ -857,7 +860,6 @@ impl<B: ContainerBackend> Container<B> {
         &mut self,
         seq: u64,
         segments: Vec<[u8; 16]>,
-        new_ids: &[[u8; 16]],
         listed: Vec<String>,
     ) -> Result<()> {
         let mut m = Manifest {
@@ -888,9 +890,7 @@ impl<B: ContainerBackend> Container<B> {
                 Ok(())
             }
             PutOutcome::Conflict => {
-                for id in new_ids {
-                    let _ = self.backend.delete(&seg_name(id)).await;
-                }
+                self.commit_listed = false;
                 Err(Error::Conflict)
             }
         }

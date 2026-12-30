@@ -460,10 +460,9 @@ async fn gc_refuses_when_manifest_moved() {
     a.put(b"from-a", b"1").unwrap();
     assert!(matches!(a.commit().await, Err(Error::Conflict)));
     a.remove_orphans(pending()).await;
-    assert_eq!(
-        backend.list("seg/").await.unwrap(),
-        live_seg_names(&b).await
-    );
+    let left = backend.list("seg/").await.unwrap();
+    assert!(left.contains(&live_seg_names(&b).await[0]));
+    assert_eq!(left.len(), 2, "a's own stays too");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -496,11 +495,10 @@ async fn concurrent_manifest_commit_conflicts() {
         assert_eq!(ok.len(), 1, "round {round}: exactly one commit wins");
         let (winner, loser_r) = if ra.is_ok() { (&a, &rb) } else { (&b, &ra) };
         assert!(matches!(loser_r, Err(Error::Conflict)));
-        // the loser's segment was cleaned up: only the winner's segments remain
-        assert_eq!(
-            backend.list("seg/").await.unwrap(),
-            live_seg_names(winner).await
-        );
+        // The winner's segments are there; the loser's stays for a later clean-up.
+        let stored = backend.list("seg/").await.unwrap();
+        let live = live_seg_names(winner).await;
+        assert!(live.iter().all(|s| stored.contains(s)), "round {round}");
         let expect = winner.get(b"who");
         let hw = winner.high_water();
         drop((a, b));
@@ -599,11 +597,8 @@ async fn commit_conflict_keeps_pending() {
     assert_eq!(b.pending_len(), 2);
     assert_eq!(b.get(b"b").as_deref(), Some(&b"from-b"[..]));
     assert_eq!(b.seq(), 0);
-    // the failed attempt left no orphan behind
-    assert_eq!(
-        backend.list("seg/").await.unwrap(),
-        live_seg_names(&a).await
-    );
+    // the failed attempt's segment is not deleted: `Conflict` proves nothing
+    assert_eq!(backend.list("seg/").await.unwrap().len(), 2);
     // retrying without reloading still conflicts and keeps the batch
     assert!(matches!(b.commit().await, Err(Error::Conflict)));
     assert_eq!(b.pending_len(), 2);
@@ -612,6 +607,11 @@ async fn commit_conflict_keeps_pending() {
     assert_eq!(b.get(b"a").as_deref(), Some(&b"from-a"[..]));
     assert_eq!(b.get(b"b").as_deref(), Some(&b"from-b"[..]));
     assert_eq!(b.commit().await.unwrap(), 2);
+    b.remove_orphans(pending()).await;
+    assert_eq!(
+        backend.list("seg/").await.unwrap(),
+        live_seg_names(&b).await
+    );
 
     b.put(b"c", b"x").unwrap();
     b.discard_pending();

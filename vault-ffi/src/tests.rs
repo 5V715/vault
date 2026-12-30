@@ -2364,7 +2364,7 @@ async fn cancel_lands_on_both_sides_of_the_manifest_write() {
         if lands_first {
             let r = r.unwrap_err();
             assert!(matches!(r, vault_container::Error::Conflict), "{r:?}");
-            assert_eq!(segments(), 4, "nothing removed after a conflict");
+            assert_eq!(segments(), 5, "nothing removed after a conflict");
         } else {
             r.unwrap();
             written.push((b"r".to_vec(), b"raced".to_vec()));

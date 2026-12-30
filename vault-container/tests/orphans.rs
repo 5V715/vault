@@ -30,6 +30,9 @@ enum Fault {
     Manifest,
     /// The manifest is written, but its writer gets an error.
     ManifestAnswer,
+    /// The manifest is written, but its writer gets `Conflict`, as when a proxy
+    /// sends the request again because the first answer was lost.
+    FalseConflict,
 }
 
 /// Memory backend that logs its writes and lists, fails them on request, and
@@ -157,6 +160,10 @@ impl ContainerBackend for Probe {
             })
             .await;
         self.check(Fault::ManifestAnswer)?;
+        if self.check(Fault::FalseConflict).is_err() {
+            assert!(matches!(r, Ok(PutOutcome::Written(_))));
+            return Ok(PutOutcome::Conflict);
+        }
         r
     }
     async fn delete(&self, name: &str) -> Result<()> {
@@ -377,7 +384,8 @@ async fn nothing_is_deleted_after_conflict_or_error() {
                 put_commit(&mut open(&p, &rk).await, "other").await.unwrap();
                 keys.push("other");
             }
-            let before = p.segments().await;
+            let mut want = p.segments().await;
+            p.take_log();
             p.fail(fault);
             c.put(b"x", b"v").unwrap();
             let r = if compaction {
@@ -392,13 +400,64 @@ async fn nothing_is_deleted_after_conflict_or_error() {
                 None => assert!(matches!(r, Err(Error::Conflict)), "{case}: {r:?}"),
                 Some(_) => assert!(matches!(r, Err(Error::Io(_))), "{case}: {r:?}"),
             }
-            assert!(before.is_subset(&p.segments().await), "{case}");
+            // Not even what this attempt wrote.
+            let put = p.take_log().into_iter();
+            want.extend(put.filter(|(op, _)| *op == Op::SegmentPut).map(|(_, n)| n));
+            assert_eq!(want.len(), keys.len() + 2, "{case}");
+            assert_eq!(p.segments().await, want, "{case}");
             if fault == Some(Fault::ManifestAnswer) {
                 keys.push("x"); // it was written
             }
             expect_keys(&p, &rk, &keys).await;
         }
     }
+}
+
+/// `Conflict` does not prove that the manifest was not written. The vault stays
+/// complete, and the next successful commit removes what is really unlisted.
+#[tokio::test]
+async fn a_landed_write_reported_as_conflict_keeps_the_vault() {
+    for compaction in [false, true] {
+        let p = Probe::new();
+        let (mut c, rk) = vault(&p, 2).await;
+        p.fail(Fault::FalseConflict);
+        c.put(b"x", b"v").unwrap();
+        let r = if compaction {
+            c.compact().await
+        } else {
+            c.commit().await
+        };
+        p.fail(None);
+        assert!(matches!(r, Err(Error::Conflict)), "{r:?}");
+        c.remove_orphans(pending()).await;
+        expect_keys(&p, &rk, &["k0", "k1", "x"]).await;
+
+        // `c` had its first commit; the conflict makes the next one list again.
+        p.plant(1).await;
+        c.reload().await.unwrap();
+        c.commit().await.unwrap();
+        c.remove_orphans(pending()).await;
+        assert_eq!(p.segments().await, listed(&c));
+        expect_keys(&p, &rk, &["k0", "k1", "x"]).await;
+    }
+}
+
+/// A commit that lost against another writer leaves its segment to the next one.
+#[tokio::test]
+async fn segments_of_a_real_conflict_go_with_the_next_commit() {
+    let p = Probe::new();
+    let (mut a, rk) = vault(&p, 1).await;
+    put_commit(&mut open(&p, &rk).await, "b").await.unwrap();
+    for _ in 0..2 {
+        let r = put_commit(&mut a, "a").await;
+        assert!(matches!(r, Err(Error::Conflict)), "{r:?}");
+    }
+    assert_eq!(p.segments().await.len(), 4);
+    a.reload().await.unwrap();
+    a.commit().await.unwrap();
+    a.remove_orphans(pending()).await;
+    assert_eq!(p.segments().await, listed(&a));
+    expect_keys(&p, &rk, &["a", "b", "k0"]).await;
 }
 
 #[tokio::test]
@@ -413,7 +472,12 @@ async fn failed_list_or_delete_does_not_fail_the_commit() {
         assert_eq!(put_commit(&mut c, "k2").await.unwrap(), 3);
         c.remove_orphans(pending()).await;
         assert_eq!(c.compact().await.unwrap(), 4);
-        assert!(p.segments().await.contains(&orphan), "{fault:?}");
+        let left = p.segments().await;
+        assert!(left.contains(&orphan), "{fault:?}");
+        if fault == Fault::List {
+            // The replaced segments are known without the list.
+            assert_eq!(left, &listed(&c) | &HashSet::from([orphan]));
+        }
         p.fail(None);
         expect_keys(&p, &rk, &["k0", "k1", "k2"]).await;
         // The next clean-up gets what is left.
