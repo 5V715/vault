@@ -27,7 +27,9 @@
 //! are detected by the manifest compare-and-swap and get [`Error::Conflict`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::pin;
 
+use futures::future::{Either, select};
 use hmac::{Hmac, Mac};
 use rand::{CryptoRng, TryRngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -538,10 +540,36 @@ impl<B: ContainerBackend> Container<B> {
     /// commits a manifest listing only them, then deletes the old segments
     /// (best effort; leftovers are removed by [`Container::gc_orphans`]).
     pub async fn compact(&mut self) -> Result<u64> {
+        let done = self.compact_unless(std::future::pending()).await?;
+        Ok(done.expect("nothing stops it"))
+    }
+
+    /// [`Container::compact`], given up when `stop` completes: `None` then, and
+    /// this container and the stored one are as before.
+    ///
+    /// The manifest write is never cut off. A backend may finish a write whose
+    /// caller is gone; a manifest that lands late would leave a container opened
+    /// in the meantime unable to commit. Once that write has started, `stop` only
+    /// cuts the deletes short, and the new `seq` is returned.
+    ///
+    /// Segments already written when it gives up (one of them maybe still in
+    /// flight) and old ones not yet deleted stay behind, listed by no manifest.
+    pub async fn compact_unless(
+        &mut self,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Option<u64>> {
+        // `select` polls `stop` first.
+        let mut stop = pin!(stop);
         let next = self.seq.checked_add(1).ok_or(Error::Conflict)?;
         // Records are produced from the live view one segment at a time.
         let stored: u64 = self.live_records().map(|r| record_bytes(&r) as u64).sum();
-        let new_ids = self.write_segments(self.live_records()).await?;
+        let new_ids = {
+            let write = pin!(self.write_segments(self.live_records()));
+            match select(stop.as_mut(), write).await {
+                Either::Left(((), _)) => return Ok(None),
+                Either::Right((ids, _)) => ids?,
+            }
+        };
         let old = std::mem::take(&mut self.segments);
         if let Err(e) = self.publish(next, new_ids.clone(), &new_ids).await {
             self.segments = old;
@@ -550,9 +578,13 @@ impl<B: ContainerBackend> Container<B> {
         self.apply_pending();
         self.stored_bytes = stored;
         for id in old.iter().filter(|id| !new_ids.contains(id)) {
-            let _ = self.backend.delete(&seg_name(id)).await;
+            let name = seg_name(id);
+            let delete = self.backend.delete(&name);
+            if let Either::Left(_) = select(stop.as_mut(), delete).await {
+                break;
+            }
         }
-        Ok(next)
+        Ok(Some(next))
     }
 
     /// Deletes `seg/` objects not referenced by the current manifest; returns how

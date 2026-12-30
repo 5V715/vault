@@ -297,6 +297,55 @@ async fn stats_track_live_and_dead_bytes() {
     assert_eq!(gone.dead_ratio(), 1.0);
 }
 
+/// Completes at the `n`th poll.
+fn at_poll(mut n: usize) -> impl Future<Output = ()> + Send {
+    std::future::poll_fn(move |_| {
+        n -= 1;
+        if n == 0 {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+}
+
+/// Stopped before its manifest write, a compaction changes nothing and the
+/// container stays usable; stopped after it, the compaction counts and only the
+/// deletes are left out.
+#[tokio::test]
+async fn compaction_stops_only_around_the_manifest_write() {
+    let backend = MemoryBackend::new();
+    let (mut c, rk) = Container::create(backend.clone(), "test-app", "https://app.example")
+        .await
+        .unwrap();
+    for k in [b"a", b"b", b"c"] {
+        c.put(k, b"1").unwrap();
+        c.commit().await.unwrap();
+    }
+    c.put(b"d", b"pending").unwrap();
+    let (mark, segments) = (c.high_water(), c.segment_ids().to_vec());
+
+    assert_eq!(c.compact_unless(at_poll(1)).await.unwrap(), None);
+    assert_eq!(c.high_water(), mark);
+    assert_eq!(c.segment_ids(), segments);
+    assert_eq!(c.pending_len(), 1, "the batch is kept");
+    assert_eq!(c.commit().await.unwrap(), mark.seq + 1);
+
+    // The memory backend never makes a write wait, so the second poll comes
+    // before the first delete.
+    let seq = c.compact_unless(at_poll(2)).await.unwrap();
+    assert_eq!(seq, Some(mark.seq + 2));
+    assert_eq!(c.high_water().seq, mark.seq + 2);
+    assert_eq!(c.segment_ids().len(), 1);
+    assert_eq!(backend.list("seg/").await.unwrap().len(), 5, "none deleted");
+    let want = c.scan_prefix(b"");
+    assert_eq!(want.len(), 4);
+    let (c, _) = Container::open_with_recovery(backend, &rk, Some(c.high_water()))
+        .await
+        .unwrap();
+    assert_eq!(c.scan_prefix(b""), want);
+}
+
 #[tokio::test]
 async fn compaction_of_empty_container() {
     let backend = MemoryBackend::new();

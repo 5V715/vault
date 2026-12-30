@@ -1483,6 +1483,29 @@ async fn lock_waits_for_pending_state_saves() {
     assert_eq!(mem.seq(), Some(seq), "saved when compact_with_crk returns");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_at_once_saves_the_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let mem = store();
+    let st = GatedStore::new(&mem, Duration::from_millis(300));
+    let c = f
+        .create(path_str(&dir), APP.into(), ORIGIN.into(), st.clone())
+        .await
+        .unwrap();
+    let h = c.handle;
+    let seq = h.clone().compact().await.unwrap();
+    h.clone().lock_at_once().await;
+    assert!(h.is_locked());
+    assert_eq!(mem.seq(), Some(seq), "saved when lock_at_once() returns");
+    // The vault opens again with its key.
+    h.clone()
+        .compact_with_crk(c.crk.clone(), None)
+        .await
+        .unwrap();
+}
+
 /// Scenario A of the final review: a session's last save still in flight
 /// while the next handle (a replication run) opens the vault. Neither the
 /// floor nor the replica marks may be lost, whichever save lands last.

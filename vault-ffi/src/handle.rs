@@ -293,6 +293,15 @@ impl VaultHandle {
         this
     }
 
+    /// Why the server did not compact.
+    fn not_compacted(&self) -> FfiError {
+        FfiError::busy(if self.server.active_session().is_some() {
+            "a session is active"
+        } else {
+            "a session was active or the vault was being locked"
+        })
+    }
+
     /// Approval CRK copies `(alive now, ever made)` (test hook).
     #[cfg(test)]
     pub(crate) fn secret_buffers(&self) -> (usize, usize) {
@@ -372,7 +381,8 @@ impl VaultHandle {
     /// CRK (unwrapped by Kotlin after a BiometricPrompt on K_auth), compact,
     /// and lock again, so the vault is unlocked only for the compaction and
     /// the CRK is dropped (zeroized) before this returns. Refused (`Busy`)
-    /// while a session is active; `WrongKey` for another vault's CRK;
+    /// while a session is active, and abandoned (`Busy`) by
+    /// [`Self::lock_at_once`]; `WrongKey` for another vault's CRK;
     /// `Rollback` if the container is older than the saved mark. Returns the
     /// new manifest seq. Kotlin wipes its `ByteArray` right after the call.
     ///
@@ -409,7 +419,7 @@ impl VaultHandle {
                 }
                 match result? {
                     Some(seq) => Ok(seq),
-                    None => Err(FfiError::busy("a session is active")),
+                    None => Err(this.not_compacted()),
                 }
             })
             .await
@@ -428,7 +438,7 @@ impl VaultHandle {
                 match this.server.compact_now().await? {
                     Some(seq) => Ok(seq),
                     None if this.server.is_locked() => Err(FfiError::locked()),
-                    None => Err(FfiError::busy("a session is active")),
+                    None => Err(this.not_compacted()),
                 }
             })
             .await
@@ -445,6 +455,23 @@ impl VaultHandle {
             .rt
             .run(async move {
                 this.server.lock().await;
+                let _ = flush(&this.shared.state).await;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// [`Self::lock`] for an app that is about to be suspended (iOS): a
+    /// compaction in progress is abandoned instead of waited for. A request, an
+    /// approval or the manifest write of a compaction in progress is still
+    /// waited for: each is short. No committed data is lost, and the state is
+    /// saved as by `lock`.
+    pub async fn lock_at_once(self: Arc<Self>) {
+        let this = self.clone();
+        let _ = self
+            .rt
+            .run(async move {
+                this.server.lock_abandoning_compaction().await;
                 let _ = flush(&this.shared.state).await;
                 Ok(())
             })

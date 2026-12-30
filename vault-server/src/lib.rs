@@ -52,6 +52,10 @@
 //!   writes and drops the container (keeping its backend, binding and high-water
 //!   mark for locked pairing); [`VaultServer::unlock`] installs a re-opened
 //!   container.
+//! - [`VaultServer::lock_abandoning_compaction`] does the same without waiting
+//!   for a running compaction. Once a compaction writes its manifest it is no
+//!   longer abandoned: that one write is waited for, so no write to the manifest
+//!   is left in flight for the next container to run into.
 //! - After a session ends the container is compacted when
 //!   [`CompactionPolicy`] says so, and only while no session is active and
 //!   nothing is staged; never on a commit path.
@@ -66,7 +70,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use vault_container::backend::ContainerBackend;
 use vault_container::engine::{Container, HighWater};
 use vault_proto::PairOffer;
@@ -377,6 +381,9 @@ pub(crate) struct Inner {
     /// High-water mark of the last container this server dropped (on `lock`):
     /// an unlock never accepts an older manifest, whatever the host passes.
     last_high_water: StdMutex<Option<HighWater>>,
+    /// Running calls of [`VaultServer::lock_abandoning_compaction`]: while there
+    /// are any, no compaction starts and a running one is abandoned.
+    closing: watch::Sender<usize>,
     pub approver: Arc<dyn Approver>,
     /// One approval prompt at a time.
     pub approval: tokio::sync::Semaphore,
@@ -404,6 +411,23 @@ impl Inner {
         self.last_high_water
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Never accept a manifest older than `hw` when unlocking.
+    fn raise_last_high_water(&self, hw: HighWater) {
+        let mut last = self.last_high_water();
+        *last = newer(Some(hw), *last);
+    }
+
+    /// Whether the vault is being locked without waiting for compactions.
+    fn is_closing(&self) -> bool {
+        *self.closing.borrow() > 0
+    }
+
+    /// Completes once [`Inner::is_closing`].
+    async fn closing(&self) {
+        // Fails only if the sender is gone, and `self` holds it.
+        let _ = self.closing.subscribe().wait_for(|n| *n > 0).await;
     }
 
     /// Report a new manifest mark to the host's observer, if any.
@@ -455,6 +479,23 @@ impl Inner {
     }
 }
 
+/// Counts one call in [`Inner::closing`] until dropped, so a caller that gives
+/// up on the call does not leave compaction switched off.
+struct Closing<'a>(&'a watch::Sender<usize>);
+
+impl<'a> Closing<'a> {
+    fn start(inner: &'a Inner) -> Self {
+        inner.closing.send_modify(|n| *n += 1);
+        Self(&inner.closing)
+    }
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 /// The stricter of two high-water marks (the higher `seq`; on a tie the one
 /// this server saw itself).
 fn newer(host: Option<HighWater>, seen: Option<HighWater>) -> Option<HighWater> {
@@ -489,7 +530,9 @@ pub fn relay_host(url: &str) -> &str {
 /// Compact the container if the policy says so, no session is active and no
 /// write is staged (compaction folds staged writes in, so it must never run
 /// under a session). Holds the container lock throughout, so no request runs
-/// meanwhile. Returns the new manifest seq if it compacted.
+/// meanwhile. Does nothing, or is abandoned, while the vault is being locked by
+/// [`VaultServer::lock_abandoning_compaction`]. Returns the new manifest seq if
+/// it compacted.
 pub(crate) async fn compact_if_needed(
     inner: &Inner,
 ) -> Result<Option<u64>, vault_container::Error> {
@@ -502,14 +545,21 @@ async fn compact(inner: &Inner, force: bool) -> Result<Option<u64>, vault_contai
     let Some(c) = guard.as_mut() else {
         return Ok(None);
     };
-    if inner.state().active.is_some() || c.pending_len() > 0 {
+    if inner.is_closing() || inner.state().active.is_some() || c.pending_len() > 0 {
         return Ok(None);
     }
     let st = c.stats();
     if !force && !inner.config.compaction.due(&st) {
         return Ok(None);
     }
-    let seq = c.compact().await?;
+    let Some(seq) = c.compact_unless(inner.closing()).await? else {
+        // The vault is being locked: drop the container and its keys now.
+        inner.raise_last_high_water(c.high_water());
+        *guard = None;
+        inner.locked.store(true, Ordering::SeqCst);
+        tracing::info!("vault compaction abandoned");
+        return Ok(None);
+    };
     inner.notify_high_water(c.high_water());
     tracing::info!(
         segments_before = st.segments,
@@ -578,6 +628,7 @@ impl VaultServer {
                 backend: StdMutex::new(backend),
                 locked: AtomicBool::new(container.is_none()),
                 last_high_water: StdMutex::new(None),
+                closing: watch::Sender::new(0),
                 container: Mutex::new(container),
                 approver,
                 approval: tokio::sync::Semaphore::new(1),
@@ -695,8 +746,7 @@ impl VaultServer {
         let taken = c.take();
         self.inner.locked.store(true, Ordering::SeqCst);
         if let Some(t) = &taken {
-            let mut hw = self.inner.last_high_water();
-            *hw = newer(Some(t.high_water()), *hw);
+            self.inner.raise_last_high_water(t.high_water());
         }
         let txs: Vec<_> = {
             let mut st = self.inner.state();
@@ -714,6 +764,21 @@ impl VaultServer {
             });
         }
         tracing::info!("vault locked");
+    }
+
+    /// [`VaultServer::lock`], but a running compaction is abandoned instead of
+    /// waited for, and none starts meanwhile (it rewrites the whole vault, which
+    /// can outlast the time iOS gives an app that leaves the screen).
+    ///
+    /// Requests and approvals in progress are still waited for: they are short,
+    /// and cutting off a commit could lose an acknowledged write. So is the
+    /// manifest write of a compaction that got that far. The stored container
+    /// is then the old or the compacted one, complete either way, and no write
+    /// to its manifest is left in flight. Segments of an abandoned compaction
+    /// stay behind; no manifest lists them.
+    pub async fn lock_abandoning_compaction(&self) {
+        let _closing = Closing::start(&self.inner);
+        self.lock().await;
     }
 
     /// Install a re-opened container (after [`VaultServer::lock`], or in place
@@ -764,8 +829,9 @@ impl VaultServer {
     /// container lock, so an approval can't unlock the vault in between. A
     /// container installed without an active session is dropped first (its
     /// uncommitted writes discarded, as by [`VaultServer::lock`]). Returns the
-    /// new manifest seq, or `None` (nothing done, `container` dropped) while
-    /// a session is active.
+    /// new manifest seq, or `None` (`container` dropped, the stored one as it
+    /// was) while a session is active or if
+    /// [`VaultServer::lock_abandoning_compaction`] was called.
     pub async fn compact_with(
         &self,
         mut container: VaultContainer,
@@ -775,20 +841,18 @@ impl VaultServer {
             return Ok(None);
         }
         if let Some(mut old) = guard.take() {
-            let mut hw = self.inner.last_high_water();
-            *hw = newer(Some(old.high_water()), *hw);
-            drop(hw);
+            self.inner.raise_last_high_water(old.high_water());
             old.discard_pending();
         }
         self.inner.locked.store(true, Ordering::SeqCst);
-        let result = container.compact().await;
+        let result = container.compact_unless(self.inner.closing()).await;
         let mark = container.high_water();
-        {
-            let mut hw = self.inner.last_high_water();
-            *hw = newer(Some(mark), *hw);
-        }
+        self.inner.raise_last_high_water(mark);
         drop(container);
-        let seq = result?;
+        let Some(seq) = result? else {
+            tracing::info!("vault compaction abandoned (locked)");
+            return Ok(None);
+        };
         self.inner.notify_high_water(mark);
         tracing::info!(seq, "vault container compacted (locked)");
         drop(guard);
