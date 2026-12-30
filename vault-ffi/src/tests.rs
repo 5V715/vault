@@ -241,7 +241,7 @@ impl Seen {
 async fn pair(
     relay: &Relay,
     handle: &Arc<VaultHandle>,
-    approver: Arc<TestApprover>,
+    approver: Arc<dyn ApproverCallback>,
     listener: Arc<TestListener>,
 ) -> (VaultSession, Seen, Result<SessionInfo, FfiError>) {
     pair_with(relay, handle, approver, listener, None).await
@@ -251,7 +251,7 @@ async fn pair(
 async fn pair_with(
     relay: &Relay,
     handle: &Arc<VaultHandle>,
-    approver: Arc<TestApprover>,
+    approver: Arc<dyn ApproverCallback>,
     listener: Arc<TestListener>,
     cancel: Option<Arc<CancelToken>>,
 ) -> (VaultSession, Seen, Result<SessionInfo, FfiError>) {
@@ -2437,4 +2437,300 @@ async fn calls_without_a_token_behave_as_before() {
         assert!(start.elapsed() < PROMPT, "the dropped call still runs");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+// ---------- the CRK handed over outside the approver's answer (Task 22) ----------
+
+/// Answers each prompt with what the test sends, as a user would.
+struct AskedApprover {
+    asked: AtomicUsize,
+    answer: mpsc::UnboundedSender<Result<ApprovalFfi, FfiError>>,
+    answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<ApprovalFfi, FfiError>>>,
+}
+
+impl AskedApprover {
+    fn new() -> Arc<Self> {
+        let (answer, answers) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            asked: AtomicUsize::new(0),
+            answer,
+            answers: tokio::sync::Mutex::new(answers),
+        })
+    }
+
+    async fn wait_asked(&self) {
+        eventually("prompt shown", || self.asked.load(Ordering::SeqCst) == 1).await;
+    }
+
+    fn answer(&self, a: ApprovalFfi) {
+        self.answer.send(Ok(a)).unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl ApproverCallback for AskedApprover {
+    async fn approve(&self, _: ApprovalRequestFfi) -> Result<ApprovalFfi, FfiError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers.lock().await.recv().await.unwrap()
+    }
+}
+
+/// A locked vault and a relay for [`AskedApprover`]'s tests.
+struct Prompted {
+    h: Arc<VaultHandle>,
+    crk: Vec<u8>,
+    relay: Relay,
+    _tmp: tempfile::TempDir,
+}
+
+/// A pairing whose prompt is shown.
+struct Prompt {
+    session: VaultSession,
+    seen: Seen,
+    approver: Arc<AskedApprover>,
+    listener: Arc<TestListener>,
+}
+
+impl Prompted {
+    async fn new(approval_timeout_secs: u64) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = VaultFactory::new(FactoryConfig {
+            approval_timeout_secs,
+            ..config()
+        })
+        .unwrap();
+        let c = create(&f, &tmp.path().join("v"), &store()).await;
+        c.handle.clone().lock().await;
+        Self {
+            h: c.handle,
+            crk: c.crk,
+            relay: relay().await,
+            _tmp: tmp,
+        }
+    }
+
+    /// Must run inside a `LocalSet`.
+    async fn prompt(&self) -> Prompt {
+        let (approver, listener) = (AskedApprover::new(), Arc::new(TestListener::default()));
+        let (session, seen, info) =
+            pair(&self.relay, &self.h, approver.clone(), listener.clone()).await;
+        info.unwrap();
+        approver.wait_asked().await;
+        Prompt {
+            session,
+            seen,
+            approver,
+            listener,
+        }
+    }
+
+    /// No copy of a key is left, and none is accepted.
+    fn assert_no_key(&self) {
+        assert!(!self.h.has_provided_crk());
+        assert_eq!(self.h.secret_buffers().0, 0);
+        let r = self.h.provide_crk(&self.crk);
+        assert!(matches!(r, Err(FfiError::InvalidInput { .. })), "{r:?}");
+        assert_eq!(self.h.secret_buffers().0, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provided_crk_approves() {
+    let v = Prompted::new(10).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let p = v.prompt().await;
+            v.h.provide_crk(&v.crk).unwrap();
+            assert!(v.h.has_provided_crk());
+            assert!(v.h.is_locked(), "a key alone approves nothing");
+            assert!(p.listener.events().is_empty());
+            p.approver.answer(ApprovalFfi::ApproveProvided);
+            confirm_and_wait_active(&p.session, &p.seen).await;
+            assert!(!v.h.is_locked());
+            assert_eq!(v.h.secret_buffers(), (0, 1));
+            v.assert_no_key();
+            p.session.lock().await;
+            assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Closed);
+
+            // The vault is unlocked now: a key that is not its own is a denial.
+            let p = v.prompt().await;
+            v.h.provide_crk(&[7; 32]).unwrap();
+            p.approver.answer(ApprovalFfi::ApproveProvided);
+            assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Denied);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_provided_without_a_key_denies() {
+    let v = Prompted::new(10).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let p = v.prompt().await;
+            p.approver.answer(ApprovalFfi::ApproveProvided);
+            assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Denied);
+            assert_eq!(wait_closed(&p.seen).await, CloseReason::Denied);
+            assert!(v.h.is_locked());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provide_crk_outside_a_call_is_refused_and_wiped() {
+    let v = Prompted::new(10).await;
+    v.assert_no_key();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let p = v.prompt().await;
+            for len in [0, 31, 33] {
+                let r = v.h.provide_crk(&vec![1; len]);
+                assert!(matches!(r, Err(FfiError::InvalidInput { .. })), "{r:?}");
+                assert!(!v.h.has_provided_crk());
+            }
+            p.approver.answer(ApprovalFfi::Deny);
+            assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Denied);
+            v.assert_no_key();
+        })
+        .await;
+    assert_eq!(v.h.secret_buffers(), (0, 0), "a refused key is not copied");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_key_is_refused() {
+    let v = Prompted::new(10).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let p = v.prompt().await;
+            v.h.provide_crk(&v.crk).unwrap();
+            let r = v.h.provide_crk(&[7; 32]);
+            assert!(matches!(r, Err(FfiError::Busy { .. })), "{r:?}");
+            assert_eq!(v.h.secret_buffers(), (1, 1));
+            // The first one stays, and approves.
+            p.approver.answer(ApprovalFfi::ApproveProvided);
+            confirm_and_wait_active(&p.session, &p.seen).await;
+            p.session.lock().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_never_reaches_the_next_call() {
+    let v = Prompted::new(2).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (how, end) in [
+                ("deny", EndReasonFfi::Denied),
+                ("throw", EndReasonFfi::Denied),
+                ("timeout", EndReasonFfi::ApprovalTimeout),
+                ("browser", EndReasonFfi::Disconnected),
+            ] {
+                let p = v.prompt().await;
+                v.h.provide_crk(&v.crk).unwrap();
+                match how {
+                    "deny" => p.approver.answer(ApprovalFfi::Deny),
+                    "throw" => {
+                        let e = FfiError::internal("thrown");
+                        p.approver.answer.send(Err(e)).unwrap();
+                    }
+                    "browser" => p.session.cancel_pairing().unwrap(),
+                    _ => {}
+                }
+                let ended = wait_ended(&p.listener).await;
+                assert_eq!(ended, end, "{how}");
+                v.assert_no_key();
+
+                let p = v.prompt().await;
+                assert!(!v.h.has_provided_crk(), "{how}");
+                p.approver.answer(ApprovalFfi::ApproveProvided);
+                assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Denied, "{how}");
+                assert!(v.h.is_locked(), "{how}");
+            }
+        })
+        .await;
+}
+
+/// A call that timed out is dropped only after the next one may have started.
+#[tokio::test]
+async fn an_ended_call_does_not_touch_the_next_ones_key() {
+    let v = Prompted::new(10).await;
+    let shared = v.h.shared.clone();
+    let first = crate::handle::KeyCallGuard::start(&shared);
+    v.h.provide_crk(&v.crk).unwrap();
+    let second = crate::handle::KeyCallGuard::start(&shared);
+    assert!(!v.h.has_provided_crk());
+    assert_eq!(v.h.secret_buffers(), (0, 1));
+    v.h.provide_crk(&v.crk).unwrap();
+    assert!(first.finish().is_none());
+    assert!(v.h.has_provided_crk());
+    assert!(second.finish().is_some());
+    v.assert_no_key();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_between_provide_and_answer_wipes_the_key() {
+    let v = Prompted::new(10).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for round in 0..20 {
+                let p = v.prompt().await;
+                v.h.provide_crk(&v.crk).unwrap();
+                if round % 2 == 0 {
+                    v.h.clone().lock_at_once().await;
+                } else {
+                    v.h.clone().lock().await;
+                }
+                v.assert_no_key();
+                p.approver.answer(ApprovalFfi::ApproveProvided);
+                assert_eq!(wait_ended(&p.listener).await, EndReasonFfi::Locked);
+                assert!(v.h.is_locked());
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mailbox_taken_ignores_a_provided_key() {
+    let v = Prompted::new(10).await;
+    let (qr, url) = offer_at(&v.relay, 9);
+    let _a = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let _b = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let approver = AskedApprover::new();
+    let call = tokio::spawn(v.h.clone().serve_offer(
+        qr,
+        approver.clone(),
+        Arc::new(TestListener::default()),
+        None,
+    ));
+    approver.wait_asked().await;
+    v.h.provide_crk(&v.crk).unwrap();
+    approver.answer(ApprovalFfi::ApproveProvided);
+    let r = call.await.unwrap();
+    assert!(matches!(r, Err(FfiError::MailboxTaken { .. })), "{r:?}");
+    assert!(v.h.is_locked());
+    assert_eq!(v.h.secret_buffers(), (0, 1));
+    v.assert_no_key();
+}
+
+/// Android's way: the answer brings the key. One handed over as well is not used.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_approve_still_works() {
+    let v = Prompted::new(10).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for extra in [false, true] {
+                let p = v.prompt().await;
+                if extra {
+                    v.h.provide_crk(&[7; 32]).unwrap();
+                }
+                let crk = v.crk.clone();
+                p.approver.answer(ApprovalFfi::Approve { crk });
+                confirm_and_wait_active(&p.session, &p.seen).await;
+                assert!(!v.h.is_locked());
+                v.assert_no_key();
+                p.session.lock().await;
+                wait_ended(&p.listener).await;
+                v.h.clone().lock().await;
+            }
+        })
+        .await;
 }

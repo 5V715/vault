@@ -15,6 +15,7 @@
 //!   key, the CRK and the manifest key; [`VaultFactory::rewrap_with_recovery_key`]
 //!   returns a CRK copy; [`VaultHandle::export_manifest_key`] returns the
 //!   manifest key while unlocked.
+//! - Swift → Rust: the CRK for an approval ([`VaultHandle::provide_crk`]).
 //! - Kotlin → Rust: the CRK in an approval ([`ApprovalFfi::Approve`]), the
 //!   manifest key for [`VaultHandle::replicate`], the recovery key for restore
 //!   and re-wrap, and replica credentials in [`ReplicaTarget`].

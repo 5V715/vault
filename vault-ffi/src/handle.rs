@@ -88,8 +88,52 @@ pub(crate) struct Shared {
     /// weak: the server owns this, so a strong reference would be a cycle
     /// keeping the open container alive).
     handle: std::sync::OnceLock<Weak<VaultHandle>>,
+    /// The running approver call that may be given the CRK, if any.
+    key_call: Mutex<Option<KeyCall>>,
     /// [`SecretBytes`] counts (tests only).
     pub(crate) secrets: Arc<SecretCounts>,
+}
+
+/// An approver call and the CRK handed over for it
+/// ([`VaultHandle::provide_crk`]).
+struct KeyCall {
+    id: u64,
+    crk: Option<SecretBytes>,
+}
+
+/// Registers an approver call in [`Shared::key_call`] until it is dropped, which
+/// wipes a CRK that was handed over and not taken.
+pub(crate) struct KeyCallGuard<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl<'a> KeyCallGuard<'a> {
+    /// A call that timed out can still be around when the next one starts: that one
+    /// takes its place (and wipes its key), and the old guard then does nothing.
+    pub(crate) fn start(shared: &'a Shared) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *locked(&shared.key_call) = Some(KeyCall { id, crk: None });
+        Self { shared, id }
+    }
+
+    /// Ends the registration and returns the CRK, if one was handed over.
+    pub(crate) fn finish(self) -> Option<SecretBytes> {
+        self.remove()
+    }
+
+    fn remove(&self) -> Option<SecretBytes> {
+        locked(&self.shared.key_call)
+            .take_if(|call| call.id == self.id)
+            .and_then(|call| call.crk)
+    }
+}
+
+impl Drop for KeyCallGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.remove());
+    }
 }
 
 /// Tell `l` about `state`. A listener error or panic is logged (without its
@@ -123,8 +167,32 @@ impl Shared {
             approver: Mutex::new(None),
             listeners: Mutex::new(Listeners::default()),
             handle: std::sync::OnceLock::new(),
+            key_call: Mutex::new(None),
             secrets: Arc::default(),
         })
+    }
+
+    /// See [`VaultHandle::provide_crk`].
+    fn provide_crk(&self, crk: &[u8]) -> Result<(), FfiError> {
+        if crk.len() != 32 {
+            return Err(FfiError::invalid("the CRK has 32 bytes"));
+        }
+        match &mut *locked(&self.key_call) {
+            None => Err(FfiError::invalid("no approval is waiting for a CRK")),
+            Some(KeyCall { crk: Some(_), .. }) => {
+                Err(FfiError::busy("the approval already has its CRK"))
+            }
+            Some(call) => {
+                call.crk = Some(SecretBytes::new(crk.to_vec(), &self.secrets));
+                Ok(())
+            }
+        }
+    }
+
+    /// Wipes a CRK handed over and refuses one for the call running now. Locking
+    /// does this itself: the sessions it ends drop their approver calls a bit later.
+    fn revoke_crk(&self) {
+        *locked(&self.key_call) = None;
     }
 
     fn emit(&self, id: u64, state: SessionStateFfi) {
@@ -133,6 +201,14 @@ impl Shared {
             notify(&l, id, state);
         }
     }
+}
+
+/// An approval, before its key is known to be this vault's.
+enum Answer {
+    /// The answer brought the CRK ([`ApprovalFfi::Approve`]).
+    Carried(SecretBytes),
+    /// The CRK was handed over before ([`ApprovalFfi::ApproveProvided`]).
+    Provided,
 }
 
 /// [`Approver`] that forwards to the Kotlin [`ApproverCallback`].
@@ -156,10 +232,15 @@ impl Approver for Bridge {
         // session (or `serve_offer`) down with it; dropping this future (the
         // server's timeout) aborts the task and so cancels the Kotlin call.
         let counts = self.0.secrets.clone();
+        // From here to the answer, `provide_crk` accepts the key.
+        let key_call = KeyCallGuard::start(&self.0);
         let task = tokio::spawn(async move {
             match cb.approve(request).await {
                 // Into zeroizing memory before anything else happens.
-                Ok(ApprovalFfi::Approve { crk }) => Some(SecretBytes::new(crk, &counts)),
+                Ok(ApprovalFfi::Approve { crk }) => {
+                    Some(Answer::Carried(SecretBytes::new(crk, &counts)))
+                }
+                Ok(ApprovalFfi::ApproveProvided) => Some(Answer::Provided),
                 Ok(ApprovalFfi::Deny) => None,
                 Err(_) => {
                     // Kotlin threw (e.g. the activity died): a denial. The
@@ -170,8 +251,15 @@ impl Approver for Bridge {
             }
         });
         let _abort = AbortOnDrop(task.abort_handle());
-        let crk = match task.await {
-            Ok(Some(crk)) => crk,
+        let answer = task.await;
+        // Taken out in any case: whatever is not used below is wiped now.
+        let provided = key_call.finish();
+        let crk = match answer {
+            Ok(Some(Answer::Carried(crk))) => crk,
+            Ok(Some(Answer::Provided)) => match provided {
+                Some(crk) => crk,
+                None => return ApprovalDecision::Deny,
+            },
             Ok(None) => return ApprovalDecision::Deny,
             Err(_) => {
                 tracing::warn!("vault-ffi: approver panicked; denied");
@@ -358,6 +446,30 @@ impl VaultHandle {
         self.server.active_session()
     }
 
+    /// Hand over the CRK for the approver call that is running, right before it
+    /// answers [`ApprovalFfi::ApproveProvided`]. Synchronous, and `crk` is only
+    /// borrowed: the bindings make no copy of it, and Rust makes one, in zeroizing
+    /// memory. (An asynchronous callback's answer is copied into a UniFFI buffer that
+    /// nobody frees if the call is dropped before Rust read it.)
+    ///
+    /// Refused, without a copy: `InvalidInput` if it is not 32 bytes or no approver
+    /// call is running, `Busy` if the call already has a key. Rust's copy is wiped
+    /// when the call ends in any way (deny, error, timeout, lock, the session's end)
+    /// or its key is used; it never reaches a later call. A request with
+    /// `mailbox_taken` stays a denial. The caller wipes its own bytes.
+    pub fn provide_crk(&self, crk: &[u8]) -> Result<(), FfiError> {
+        self.shared.provide_crk(crk)
+    }
+
+    /// Whether a CRK handed over with [`Self::provide_crk`] is still waiting for its
+    /// approver call's answer. Never after [`Self::lock`] or [`Self::lock_at_once`]
+    /// returned.
+    pub fn has_provided_crk(&self) -> bool {
+        locked(&self.shared.key_call)
+            .as_ref()
+            .is_some_and(|call| call.crk.is_some())
+    }
+
     pub async fn stats(self: Arc<Self>) -> Result<VaultStats, FfiError> {
         let this = self.clone();
         self.rt
@@ -475,6 +587,7 @@ impl VaultHandle {
             .rt
             .run(async move {
                 this.server.lock().await;
+                this.shared.revoke_crk();
                 let _ = flush(&this.shared.state).await;
                 Ok(())
             })
@@ -497,6 +610,7 @@ impl VaultHandle {
             .run(async move {
                 let closing = this.server.start_closing();
                 this.server.lock().await;
+                this.shared.revoke_crk();
                 // Calls that still hold the CRK give up on `closing`, wherever they
                 // are; one that starts now is refused.
                 drop(this.compacting.write().await);

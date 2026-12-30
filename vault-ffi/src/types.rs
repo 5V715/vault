@@ -237,9 +237,16 @@ pub enum ApprovalFfi {
     /// Codes match and the BiometricPrompt unwrapped the CRK: its 32 bytes.
     /// Rust copies them into zeroizing memory at once and wipes the copy after
     /// the unlock; Kotlin wipes its `ByteArray` right after the call.
+    ///
+    /// If the call is dropped (lock, timeout) just when this answer arrives, UniFFI
+    /// leaves the buffer that carried it unfreed, so not wiped either. iOS uses
+    /// [`Self::ApproveProvided`], which has no such copy.
     Approve {
         crk: Vec<u8>,
     },
+    /// Codes match, and the CRK was handed over with
+    /// [`VaultHandle::provide_crk`] during this call. Without one it is a denial.
+    ApproveProvided,
 }
 
 impl fmt::Debug for ApprovalFfi {
@@ -247,6 +254,7 @@ impl fmt::Debug for ApprovalFfi {
         f.write_str(match self {
             Self::Deny => "Deny",
             Self::Approve { .. } => "Approve(<redacted>)",
+            Self::ApproveProvided => "ApproveProvided",
         })
     }
 }
