@@ -15,7 +15,6 @@ let package = Package(
     .target(
       name: "VaultFFI",
       dependencies: ["vault_ffiFFI"],
-      exclude: ["Generated"],
       // UniFFI 0.32 generates Swift 5 code.
       swiftSettings: [.swiftLanguageMode(.v5)]
     ),
