@@ -26,11 +26,17 @@
 //! freed block, before the memory is reused. Kotlin wipes its `ByteArray`s
 //! after use. Nothing here logs secrets.
 //!
-//! Async calls run on a tokio runtime owned by the factory; cancelling the
-//! Kotlin coroutine aborts the Rust task.
+//! Async calls run on a tokio runtime owned by the factory. Kotlin cancels one
+//! by dropping it: cancelling the coroutine drops the Rust future, which aborts
+//! the task. The generated Swift code does not drop the future when a `Task` is
+//! cancelled, so Swift must pass a [`CancelToken`] to the long calls
+//! ([`VaultFactory::restore`], [`VaultHandle::serve_offer`],
+//! [`VaultHandle::replicate`], [`VaultHandle::compact_with_crk`]) and cancel
+//! that; they then fail with [`FfiError::Cancelled`].
 
 uniffi::setup_scaffolding!();
 
+mod cancel;
 mod error;
 mod factory;
 mod handle;
@@ -48,6 +54,7 @@ static ALLOCATOR: wipe_alloc::WipeOnFree<std::alloc::System> =
 #[cfg(test)]
 mod tests;
 
+pub use cancel::CancelToken;
 pub use error::FfiError;
 pub use factory::VaultFactory;
 pub use handle::VaultHandle;

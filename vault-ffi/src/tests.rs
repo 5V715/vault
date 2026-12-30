@@ -244,6 +244,17 @@ async fn pair(
     approver: Arc<TestApprover>,
     listener: Arc<TestListener>,
 ) -> (VaultSession, Seen, Result<SessionInfo, FfiError>) {
+    pair_with(relay, handle, approver, listener, None).await
+}
+
+/// [`pair`] with a cancel token for `serve_offer`.
+async fn pair_with(
+    relay: &Relay,
+    handle: &Arc<VaultHandle>,
+    approver: Arc<TestApprover>,
+    listener: Arc<TestListener>,
+    cancel: Option<Arc<CancelToken>>,
+) -> (VaultSession, Seen, Result<SessionInfo, FfiError>) {
     let seen = Seen::default();
     let (qr_tx, mut qr_rx) = mpsc::unbounded_channel::<String>();
     let cb = {
@@ -273,7 +284,10 @@ async fn pair(
         .await
         .unwrap()
         .unwrap();
-    let info = handle.clone().serve_offer(qr, approver, listener).await;
+    let info = handle
+        .clone()
+        .serve_offer(qr, approver, listener, cancel)
+        .await;
     (session, seen, info)
 }
 
@@ -536,7 +550,7 @@ async fn mailbox_taken_forces_deny() {
     let listener = Arc::new(TestListener::default());
     let r = h
         .clone()
-        .serve_offer(qr, approver.clone(), listener.clone())
+        .serve_offer(qr, approver.clone(), listener.clone(), None)
         .await;
     assert!(matches!(r, Err(FfiError::MailboxTaken { .. })), "{r:?}");
     let reqs = approver.requests();
@@ -632,7 +646,7 @@ async fn replicate_with_manifest_key_only() {
     };
     let res = h
         .clone()
-        .replicate(mk.clone(), vec![target()])
+        .replicate(mk.clone(), vec![target()], None)
         .await
         .unwrap();
     assert_eq!(res.len(), 1);
@@ -664,7 +678,7 @@ async fn replicate_with_manifest_key_only() {
     // Idempotent.
     let res = h
         .clone()
-        .replicate(mk.clone(), vec![target()])
+        .replicate(mk.clone(), vec![target()], None)
         .await
         .unwrap();
     assert_eq!(
@@ -676,9 +690,12 @@ async fn replicate_with_manifest_key_only() {
         }
     );
     // A wrong key or a malformed one is refused before any replica is touched.
-    let r = h.clone().replicate(vec![9; 32], vec![target()]).await;
+    let r = h.clone().replicate(vec![9; 32], vec![target()], None).await;
     assert!(matches!(r, Err(FfiError::WrongKey { .. })), "{r:?}");
-    let r = h.clone().replicate(mk[..31].to_vec(), vec![target()]).await;
+    let r = h
+        .clone()
+        .replicate(mk[..31].to_vec(), vec![target()], None)
+        .await;
     assert!(matches!(r, Err(FfiError::InvalidInput { .. })), "{r:?}");
 }
 
@@ -703,6 +720,7 @@ async fn restore_from_local_replica() {
                 id: "r1".into(),
                 target: source(),
             }],
+            None,
         )
         .await
         .unwrap();
@@ -715,13 +733,27 @@ async fn restore_from_local_replica() {
     // Failures leave nothing behind.
     let other = RecoveryKey::generate().to_display().to_string();
     let r = f
-        .restore(path_str(&new_dir), source(), "r1".into(), other, store())
+        .restore(
+            path_str(&new_dir),
+            source(),
+            "r1".into(),
+            other,
+            store(),
+            None,
+        )
         .await;
     assert!(matches!(r, Err(FfiError::WrongKey { .. })), "{r:?}");
     let mut typo = c.recovery_key.clone();
     typo.replace_range(0..1, if typo.starts_with('A') { "B" } else { "A" });
     let r = f
-        .restore(path_str(&new_dir), source(), "r1".into(), typo, store())
+        .restore(
+            path_str(&new_dir),
+            source(),
+            "r1".into(),
+            typo,
+            store(),
+            None,
+        )
         .await;
     assert!(matches!(r, Err(FfiError::RecoveryKeyTypo { .. })), "{r:?}");
     assert_eq!(entries(), 0, "no staging or target directory left");
@@ -734,6 +766,7 @@ async fn restore_from_local_replica() {
             "r1".into(),
             c.recovery_key.clone(),
             st.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -777,6 +810,7 @@ async fn restore_from_local_replica() {
             "r1".into(),
             c.recovery_key,
             store(),
+            None,
         )
         .await;
     assert!(matches!(r, Err(FfiError::AlreadyExists { .. })), "{r:?}");
@@ -847,9 +881,9 @@ async fn compact_with_crk_unlocks_only_for_the_compaction() {
     let before = st.seq().unwrap();
 
     // Another key, or a malformed one: refused, still locked.
-    let wrong = h.clone().compact_with_crk(vec![7u8; 32]).await;
+    let wrong = h.clone().compact_with_crk(vec![7u8; 32], None).await;
     assert!(matches!(wrong, Err(FfiError::WrongKey { .. })), "{wrong:?}");
-    let short = h.clone().compact_with_crk(vec![1u8; 31]).await;
+    let short = h.clone().compact_with_crk(vec![1u8; 31], None).await;
     assert!(
         matches!(short, Err(FfiError::InvalidInput { .. })),
         "{short:?}"
@@ -857,7 +891,7 @@ async fn compact_with_crk_unlocks_only_for_the_compaction() {
     assert!(h.is_locked());
 
     // The right CRK: compacted, the new mark saved, and locked again.
-    let seq = h.clone().compact_with_crk(crk).await.unwrap();
+    let seq = h.clone().compact_with_crk(crk, None).await.unwrap();
     assert!(seq > before, "{seq} > {before}");
     assert!(h.is_locked());
     eventually("mark saved", || st.seq() == Some(seq)).await;
@@ -920,6 +954,7 @@ async fn errors_map_to_ffi_enum() {
             FfiError::Storage { .. } => "Storage",
             FfiError::Unsupported { .. } => "Unsupported",
             FfiError::Callback { .. } => "Callback",
+            FfiError::Cancelled { .. } => "Cancelled",
             FfiError::Internal { .. } => "Internal",
         }
     }
@@ -970,6 +1005,7 @@ async fn errors_map_to_ffi_enum() {
             "nope".into(),
             TestApprover::new(Mode::Deny),
             Arc::new(TestListener::default()),
+            None,
         )
         .await;
     assert!(matches!(r, Err(FfiError::BadOffer { .. })), "{r:?}");
@@ -994,6 +1030,7 @@ async fn errors_map_to_ffi_enum() {
                     password: secret.into(),
                 },
             }],
+            None,
         )
         .await;
     let e = r.unwrap_err();
@@ -1061,6 +1098,7 @@ async fn extra_ca_only_when_set() {
             qr(),
             TestApprover::new(Mode::Deny),
             Arc::new(TestListener::default()),
+            None,
         )
         .await;
     match r {
@@ -1082,6 +1120,7 @@ async fn extra_ca_only_when_set() {
         qr(),
         TestApprover::new(Mode::Deny),
         Arc::new(TestListener::default()),
+        None,
     ));
     eventually("vault in the mailbox", || {
         relay.mailboxes.open_connections() == 1
@@ -1193,7 +1232,7 @@ async fn bg_replication_refuses_rollback() {
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
     let res = h
         .clone()
-        .replicate(mk.clone(), vec![target()])
+        .replicate(mk.clone(), vec![target()], None)
         .await
         .unwrap();
     assert!(matches!(
@@ -1208,7 +1247,7 @@ async fn bg_replication_refuses_rollback() {
     std::fs::remove_dir_all(&dir).unwrap();
     copy_dir(&old, &dir);
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
-    let r = h.clone().replicate(mk.clone(), vec![target()]).await;
+    let r = h.clone().replicate(mk.clone(), vec![target()], None).await;
     assert!(matches!(r, Err(FfiError::RollbackDetected { .. })), "{r:?}");
     assert_eq!(replica_manifest(), synced, "nothing was pushed");
     // Same seq as the mark but another manifest: a fork, refused too. (The
@@ -1224,7 +1263,7 @@ async fn bg_replication_refuses_rollback() {
     });
     let f = factory();
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
-    let r = h.clone().replicate(mk.clone(), vec![target()]).await;
+    let r = h.clone().replicate(mk.clone(), vec![target()], None).await;
     assert!(matches!(r, Err(FfiError::RollbackDetected { .. })), "{r:?}");
     assert_eq!(replica_manifest(), synced);
 
@@ -1234,7 +1273,7 @@ async fn bg_replication_refuses_rollback() {
     saved_with(&st, |p| p.high_water = Some(hw1));
     let f = factory();
     let h = f.open(path_str(&dir), st.clone()).await.unwrap();
-    let res = h.clone().replicate(mk, vec![target()]).await.unwrap();
+    let res = h.clone().replicate(mk, vec![target()], None).await.unwrap();
     assert!(
         matches!(
             res[0].outcome,
@@ -1298,7 +1337,12 @@ async fn approver_error_denies() {
     let approver = TestApprover::new(Mode::Throw);
     let r = h
         .clone()
-        .serve_offer(qr, approver.clone(), Arc::new(TestListener::default()))
+        .serve_offer(
+            qr,
+            approver.clone(),
+            Arc::new(TestListener::default()),
+            None,
+        )
         .await;
     assert!(matches!(r, Err(FfiError::MailboxTaken { .. })), "{r:?}");
     assert_eq!(approver.requests().len(), 1);
@@ -1435,7 +1479,7 @@ async fn lock_waits_for_pending_state_saves() {
     h.clone().flush_state().await.unwrap();
 
     // compact_with_crk saves its mark before it returns, too.
-    let seq = h.clone().compact_with_crk(crk).await.unwrap();
+    let seq = h.clone().compact_with_crk(crk, None).await.unwrap();
     assert_eq!(mem.seq(), Some(seq), "saved when compact_with_crk returns");
 }
 
@@ -1470,6 +1514,7 @@ async fn handles_of_one_vault_share_state() {
                     path: path_str(&rep),
                 },
             }],
+            None,
         )
         .await
         .unwrap();
@@ -1598,4 +1643,409 @@ async fn unsaved_state_reaches_the_next_handle() {
     assert_eq!(h.clone().stats().await.unwrap().seq, Some(seq));
     h.clone().lock().await;
     assert_eq!(mem.seq(), Some(seq));
+}
+
+// ---------- explicit cancellation (Swift) ----------
+
+/// A cancelled call returns within this.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// A server that accepts connections (the receiver fires at the first) and
+/// never answers. Returns its URL, for a WebDAV replica.
+async fn silent_server() -> (String, oneshot::Receiver<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dav", l.local_addr().unwrap());
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        let mut open = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            open.push(s);
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+    (url, rx)
+}
+
+fn dav(url: String) -> ReplicaTarget {
+    ReplicaTarget::WebDav {
+        url,
+        user: "u".into(),
+        password: "p".into(),
+    }
+}
+
+fn local(path: &Path) -> ReplicaTarget {
+    ReplicaTarget::Local {
+        path: path_str(path),
+    }
+}
+
+fn named(target: ReplicaTarget) -> Vec<NamedReplica> {
+    vec![NamedReplica {
+        id: "r1".into(),
+        target,
+    }]
+}
+
+/// A pairing code for mailbox `mailbox` at `relay`, and that mailbox's URL.
+fn offer_at(relay: &Relay, mailbox: u8) -> (String, String) {
+    let qr = vault_proto::noise::PairKeys::generate(
+        format!("http://{}", relay.addr),
+        [mailbox; 16],
+        APP.into(),
+        ORIGIN.into(),
+    )
+    .unwrap()
+    .offer()
+    .to_qr()
+    .unwrap();
+    let id = format!("{mailbox:02x}").repeat(16);
+    (qr, format!("ws://{}/mailbox/{id}", relay.addr))
+}
+
+/// The result of a spawned call that was just cancelled; panics if it takes
+/// longer than [`PROMPT`].
+async fn prompt<R>(call: tokio::task::JoinHandle<R>) -> R {
+    tokio::time::timeout(PROMPT, call)
+        .await
+        .expect("a cancelled call returns promptly")
+        .unwrap()
+}
+
+/// Key/value pairs that fill several segments, committed one by one.
+async fn fill(dir: &Path, crk: &[u8], commits: u8, size: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut all = Vec::new();
+    for i in 0..commits {
+        let (k, v) = (vec![b'k', i], vec![i; size]);
+        commit_direct(dir, crk, &k, &v).await;
+        all.push((k, v));
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_replicate_returns_and_frees_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let c = create(&f, &tmp.path().join("v"), &store()).await;
+    let (h, mk) = (c.handle, c.manifest_key);
+    let (url, accepted) = silent_server().await;
+    let token = CancelToken::new();
+    let call = tokio::spawn(
+        h.clone()
+            .replicate(mk.clone(), named(dav(url)), Some(token.clone())),
+    );
+    tokio::time::timeout(T, accepted).await.unwrap().unwrap();
+    assert!(!call.is_finished());
+    assert!(!token.is_cancelled());
+    token.cancel();
+    token.cancel(); // twice is once
+    assert!(token.is_cancelled());
+    let r = prompt(call).await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    assert_eq!(r.unwrap_err().to_string(), "cancelled");
+
+    // At once: the replication guard is already free.
+    let r = h
+        .clone()
+        .replicate(mk, named(local(&tmp.path().join("rep"))), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(r[0].outcome, ReplicaOutcomeFfi::Synced { .. }),
+        "{r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_restore_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("phone");
+    std::fs::create_dir(&phone).unwrap();
+    let f = factory();
+    let (url, accepted) = silent_server().await;
+    let token = CancelToken::new();
+    let call = tokio::spawn({
+        let (f, dir, token) = (f.clone(), path_str(&phone.join("v")), token.clone());
+        let rk = RecoveryKey::generate().to_display().to_string();
+        async move {
+            f.restore(dir, dav(url), "r1".into(), rk, store(), Some(token))
+                .await
+        }
+    });
+    tokio::time::timeout(T, accepted).await.unwrap().unwrap();
+    token.cancel();
+    let r = prompt(call).await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    assert_eq!(std::fs::read_dir(&phone).unwrap().count(), 0);
+}
+
+/// Like [`cancelled_restore_leaves_nothing`], but with the staging directory
+/// in use: file writes in flight must not outlive (or bring back) it.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_cancelled_at_any_point_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, rep) = (tmp.path().join("v"), tmp.path().join("rep"));
+    let f = factory();
+    let st = store();
+    let c = create(&f, &dir, &st).await;
+    drop(c.handle);
+    fill(&dir, &c.crk, 12, 20_000).await;
+    let h = f.open(path_str(&dir), st).await.unwrap();
+    h.clone()
+        .replicate(c.manifest_key, named(local(&rep)), None)
+        .await
+        .unwrap();
+
+    let mut cancelled = 0;
+    for round in 0..60u64 {
+        let phone = tmp.path().join(format!("phone{round}"));
+        std::fs::create_dir(&phone).unwrap();
+        let token = CancelToken::new();
+        let call = tokio::spawn({
+            let (f, dir, token) = (f.clone(), path_str(&phone.join("v")), token.clone());
+            let (src, rk) = (local(&rep), c.recovery_key.clone());
+            async move {
+                f.restore(dir, src, "r1".into(), rk, store(), Some(token))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_micros(round * 500)).await;
+        token.cancel();
+        let entries = || -> Vec<_> {
+            std::fs::read_dir(&phone)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        match prompt(call).await {
+            Ok(_) => assert_eq!(entries(), ["v"], "round {round}"),
+            Err(FfiError::Cancelled { .. }) => {
+                cancelled += 1;
+                assert!(entries().is_empty(), "round {round}: {:?}", entries());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(
+                    entries().is_empty(),
+                    "round {round}, later: {:?}",
+                    entries()
+                );
+            }
+            Err(e) => panic!("round {round}: {e:?}"),
+        }
+    }
+    assert!(cancelled > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_serve_offer_returns_before_the_handshake_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let c = create(&f, &tmp.path().join("v"), &store()).await;
+    let (h, crk) = (c.handle, c.crk);
+    h.clone().lock().await;
+    let relay = relay().await;
+    let (qr, _) = offer_at(&relay, 7);
+    let token = CancelToken::new();
+    let call = tokio::spawn(h.clone().serve_offer(
+        qr,
+        TestApprover::new(Mode::Deny),
+        Arc::new(TestListener::default()),
+        Some(token.clone()),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!call.is_finished(), "waiting for the browser");
+    token.cancel();
+    let r = prompt(call).await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    assert_eq!(h.active_session(), None);
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let listener = Arc::new(TestListener::default());
+            let approver = TestApprover::new(Mode::Approve(crk));
+            let (session, seen, info) = pair(&relay, &h, approver, listener.clone()).await;
+            info.unwrap();
+            confirm_and_wait_active(&session, &seen).await;
+            session.lock().await;
+            assert_eq!(wait_ended(&listener).await, EndReasonFfi::Closed);
+        })
+        .await;
+}
+
+/// Never answers; `shown` and `dropped` tell when its call began and ended.
+#[derive(Default)]
+struct SilentApprover {
+    shown: AtomicUsize,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ApproverCallback for SilentApprover {
+    async fn approve(&self, request: ApprovalRequestFfi) -> Result<ApprovalFfi, FfiError> {
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _count = CountDrop(self.dropped.clone());
+        assert!(request.mailbox_taken);
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_serve_offer_cancels_the_mailbox_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let h = create(&f, &tmp.path().join("v"), &store()).await.handle;
+    let relay = relay().await;
+    let (qr, url) = offer_at(&relay, 8);
+    // Two parties already hold the mailbox.
+    let _a = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let _b = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let approver = Arc::new(SilentApprover::default());
+    let token = CancelToken::new();
+    let call = tokio::spawn(h.clone().serve_offer(
+        qr,
+        approver.clone(),
+        Arc::new(TestListener::default()),
+        Some(token.clone()),
+    ));
+    eventually("warning shown", || {
+        approver.shown.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(approver.dropped.load(Ordering::SeqCst), 0);
+    token.cancel();
+    let r = prompt(call).await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    eventually("approver call dropped", || {
+        approver.dropped.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_cancelled_before_the_call_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let st = store();
+    let c = create(&f, &dir, &st).await;
+    let h = c.handle;
+    h.clone().lock().await;
+    let (seq, manifest) = (st.seq(), std::fs::read(dir.join("manifest")).unwrap());
+    let token = CancelToken::new();
+    token.cancel();
+    let r = h
+        .clone()
+        .compact_with_crk(c.crk.clone(), Some(token.clone()))
+        .await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    // One token serves several calls, and nothing at all runs: not even the
+    // key check.
+    let r = h.clone().compact_with_crk(vec![1; 3], Some(token)).await;
+    assert!(matches!(r, Err(FfiError::Cancelled { .. })), "{r:?}");
+    assert_eq!(st.seq(), seq);
+    assert_eq!(h.clone().stats().await.unwrap().seq, seq);
+    assert_eq!(std::fs::read(dir.join("manifest")).unwrap(), manifest);
+    assert!(h.is_locked());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_completion_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let c = create(&f, &tmp.path().join("v"), &store()).await;
+    let (h, crk) = (c.handle, c.crk);
+    h.clone().lock().await;
+    let relay = relay().await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let token = CancelToken::new();
+            let listener = Arc::new(TestListener::default());
+            let approver = TestApprover::new(Mode::Approve(crk));
+            let (session, seen, info) =
+                pair_with(&relay, &h, approver, listener.clone(), Some(token.clone())).await;
+            let info = info.unwrap();
+            token.cancel();
+            confirm_and_wait_active(&session, &seen).await;
+            assert_eq!(h.active_session(), Some(info.session_id));
+            let b = session.backend().unwrap();
+            b.put(b"k", b"v").await.unwrap();
+            b.flush_commit().await.unwrap();
+            assert_eq!(b.get(b"k").await.unwrap().as_deref(), Some(&b"v"[..]));
+            session.lock().await;
+            assert_eq!(wait_ended(&listener).await, EndReasonFfi::Closed);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_cancelled_at_any_point_keeps_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let f = factory();
+    let st = store();
+    let c = create(&f, &dir, &st).await;
+    drop(c.handle);
+    let written = fill(&dir, &c.crk, 16, 50_000).await;
+    let h = f.open(path_str(&dir), st.clone()).await.unwrap();
+    let mut cancelled = 0;
+    for round in 0..40u64 {
+        let token = CancelToken::new();
+        let call = tokio::spawn(
+            h.clone()
+                .compact_with_crk(c.crk.clone(), Some(token.clone())),
+        );
+        tokio::time::sleep(Duration::from_millis(round * 2)).await;
+        token.cancel();
+        match prompt(call).await {
+            Ok(_) => {}
+            Err(FfiError::Cancelled { .. }) => cancelled += 1,
+            Err(e) => panic!("round {round}: {e:?}"),
+        }
+        assert!(h.is_locked());
+        let b = LocalBackend::open(&dir).await.unwrap();
+        let mark = st.state().high_water;
+        let v = Container::open_with_crk(b, Crk::from_slice(&c.crk).unwrap(), mark)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        for (k, want) in &written {
+            assert!(v.get(k).as_deref() == Some(&want[..]), "round {round}");
+        }
+    }
+    assert!(cancelled > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_without_a_token_behave_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = factory();
+    let c = create(&f, &tmp.path().join("v"), &store()).await;
+    let (h, mk) = (c.handle, c.manifest_key);
+    let (url, accepted) = silent_server().await;
+    let call = tokio::spawn(h.clone().replicate(mk.clone(), named(dav(url)), None));
+    tokio::time::timeout(T, accepted).await.unwrap().unwrap();
+    let target = || named(local(&tmp.path().join("rep")));
+    let r = h.clone().replicate(mk.clone(), target(), None).await;
+    assert!(matches!(r, Err(FfiError::Busy { .. })), "{r:?}");
+    // Dropping the future (what a cancelled Kotlin coroutine does) aborts the
+    // task, soon after.
+    call.abort();
+    let start = std::time::Instant::now();
+    loop {
+        match h.clone().replicate(mk.clone(), target(), None).await {
+            Ok(_) => break,
+            Err(FfiError::Busy { .. }) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(start.elapsed() < PROMPT, "the dropped call still runs");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

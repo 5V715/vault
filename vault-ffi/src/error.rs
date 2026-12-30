@@ -75,6 +75,9 @@ pub enum FfiError {
     /// A Kotlin callback (high-water store) failed.
     #[error("callback failed: {detail}")]
     Callback { detail: String },
+    /// The call's [`crate::CancelToken`] was cancelled; its work has stopped.
+    #[error("cancelled")]
+    Cancelled { detail: String },
     /// A bug or a panicked task.
     #[error("internal error: {detail}")]
     Internal { detail: String },
@@ -102,6 +105,12 @@ impl FfiError {
     pub(crate) fn storage(detail: impl Into<String>) -> Self {
         Self::Storage {
             detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::Cancelled {
+            detail: "the caller cancelled the call".into(),
         }
     }
 

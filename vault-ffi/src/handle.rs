@@ -16,6 +16,7 @@ use vault_server::{
 };
 use zeroize::Zeroizing;
 
+use crate::cancel::CancelToken;
 use crate::error::FfiError;
 use crate::replica::{backend_for, result_of};
 use crate::runtime::OwnedRuntime;
@@ -374,11 +375,19 @@ impl VaultHandle {
     /// while a session is active; `WrongKey` for another vault's CRK;
     /// `Rollback` if the container is older than the saved mark. Returns the
     /// new manifest seq. Kotlin wipes its `ByteArray` right after the call.
-    pub async fn compact_with_crk(self: Arc<Self>, crk: Vec<u8>) -> Result<u64, FfiError> {
+    ///
+    /// `cancel` stops it (`Cancelled`): the CRK is dropped and the vault is as
+    /// before, or already compacted if the new manifest was being written.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn compact_with_crk(
+        self: Arc<Self>,
+        crk: Vec<u8>,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<u64, FfiError> {
         let crk = Zeroizing::new(crk);
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let key =
                     Crk::from_slice(&crk).map_err(|_| FfiError::invalid("the CRK has 32 bytes"))?;
                 drop(crk);
@@ -460,15 +469,21 @@ impl VaultHandle {
     ///
     /// Fails with `MailboxTaken` after warning `approver` if the relay mailbox
     /// was already taken; nothing is approved then.
+    ///
+    /// `cancel` stops the dialing, the handshake or that warning
+    /// (`Cancelled`). Once this has returned a session it does nothing: end
+    /// the session with [`Self::lock`].
+    #[uniffi::method(default(cancel = None))]
     pub async fn serve_offer(
         self: Arc<Self>,
         qr: String,
         approver: Arc<dyn ApproverCallback>,
         listener: Arc<dyn SessionListener>,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<SessionInfo, FfiError> {
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let offer = PairOffer::from_qr(qr.trim())?;
                 *locked(&this.shared.approver) = Some(approver);
                 let h = this.server.serve_offer(offer).await?;
@@ -527,15 +542,20 @@ impl VaultHandle {
     /// `WrongKey` if `manifest_key` does not open this vault's manifest;
     /// `RollbackDetected` (nothing pushed) if the local container is older
     /// than, or forks from, the saved high-water mark.
+    ///
+    /// `cancel` stops it (`Cancelled`); another replication can start at once.
+    /// What was uploaded stays, and the next replication completes it.
+    #[uniffi::method(default(cancel = None))]
     pub async fn replicate(
         self: Arc<Self>,
         manifest_key: Vec<u8>,
         targets: Vec<NamedReplica>,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Vec<ReplicaResult>, FfiError> {
         let mk = Zeroizing::new(manifest_key);
         let this = self.clone();
         self.rt
-            .run(async move {
+            .run_cancellable(cancel, async move {
                 let mut key = Zeroizing::new([0u8; 32]);
                 if mk.len() != 32 {
                     return Err(FfiError::invalid("the manifest key has 32 bytes"));
