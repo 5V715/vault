@@ -34,16 +34,22 @@ fail() { echo "build-ffi.sh: $*" >&2; exit 1; }
 # own code was built for exactly that version. Rust's prebuilt std names an older
 # one, which is fine.
 check_library() {
-  local lib="$1" platform="$2" archs commands platforms versions newest
+  local lib="$1" platform="$2" archs commands platforms objects versions newest
   archs="$(lipo -archs "$lib")"
   [ "$archs" = arm64 ] || fail "$lib has architectures '$archs', expected arm64"
   commands="$(otool -l "$lib")"
   platforms="$(awk '$1 == "platform" { print $2 }' <<< "$commands" | sort -u)"
   [ "$platforms" = "$platform" ] || fail "$lib is for platforms '$platforms', expected $platform"
-  # Objects for iOS before 12 carry LC_VERSION_MIN_IPHONEOS instead, without a platform.
-  versions="$(awk '$1 == "cmd" { old = $2 == "LC_VERSION_MIN_IPHONEOS" }
-    $1 == "minos" || (old && $1 == "version") { print $2 }' <<< "$commands" \
-    | sort -t. -k1,1n -k2,2n | uniq -c)"
+  # One line per object: its minimum iOS version, or "none" and its name. Objects for
+  # iOS before 12 carry LC_VERSION_MIN_IPHONEOS instead, without a platform.
+  objects="$(awk 'function finish() { if (inside) print (version ? version : "none " name) }
+    /^[^ \t].*\):$/ { finish(); inside = 0; version = ""; name = $0 }
+    $1 == "Load" && $2 == "command" && $3 == 0 { inside = 1 }
+    $1 == "cmd" { old = $2 == "LC_VERSION_MIN_IPHONEOS" }
+    $1 == "minos" || (old && $1 == "version") { version = $2 }
+    END { finish() }' <<< "$commands")"
+  if grep '^none' <<< "$objects" >&2; then fail "$lib has objects without a minimum iOS version"; fi
+  versions="$(sort -t. -k1,1n -k2,2n <<< "$objects" | uniq -c)"
   echo "$lib: arm64, platform $platform, objects per minimum iOS version:"
   echo "$versions"
   newest="$(awk 'END { print $2 }' <<< "$versions")"
@@ -58,10 +64,13 @@ framework_args=()
 lib=
 for target in $targets; do
   # The crate type is given here, not in Cargo.toml: other builds have no use for
-  # a static library of this size.
-  IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN" cargo rustc -p vault-ffi --lib --crate-type staticlib \
-    --profile "$profile" --locked --target "$target" -- --print native-static-libs
+  # a static library of this size. --target-dir overrides every other setting, and
+  # with the old library gone nothing but this build's can be packed.
   lib="$target_dir/$target/$out_name/libvault_ffi.a"
+  rm -f "$lib"
+  IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN" cargo rustc -p vault-ffi --lib --crate-type staticlib \
+    --profile "$profile" --locked --target "$target" --target-dir "$target_dir" \
+    -- --print native-static-libs
   case "$target" in *-sim) check_library "$lib" 7 ;; *) check_library "$lib" 2 ;; esac
   framework_args+=(-library "$lib" -headers ios/build/ffi-headers)
 done

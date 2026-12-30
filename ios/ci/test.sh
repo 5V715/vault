@@ -26,7 +26,7 @@ case "$source_path" in
   *) cd "$source_path" ;;
 esac
 xcodebuild test -scheme "$scheme" \
-  -destination "platform=iOS Simulator,name=$IOS_SIM_DEVICE,OS=$IOS_SIM_OS" \
+  -destination "platform=iOS Simulator,arch=arm64,name=$IOS_SIM_DEVICE,OS=$IOS_SIM_OS" \
   -derivedDataPath "$root/ios/build/DerivedData/$scheme" \
   -resultBundlePath "$result" \
   -parallel-testing-enabled NO \
